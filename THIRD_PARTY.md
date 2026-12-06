@@ -9,6 +9,7 @@ because the game loads them at startup.
 | File | What it is | Status |
 | --- | --- | --- |
 | `NotoSans-Regular.ttf` | Noto Sans Regular | SIL Open Font License 1.1 (OFL). Redistributable under the OFL, which also covers the copy bundled here. |
+| `NotoSansSymbols2-Regular.ttf` | Noto Sans Symbols 2 (★ and UI symbols) | SIL Open Font License 1.1 (OFL). Redistributable under the OFL. |
 | `Fantique-Snails.ttf` | decorative display face used for titles | Not OFL, not public domain. Comes from the Deenote Deemo asset set. |
 | `Dragon-Serial-Regular.ttf` | decorative serif face used for headings | Not OFL, not public domain. Comes from the Deenote Deemo asset set. |
 

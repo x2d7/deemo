@@ -4184,7 +4184,7 @@ pub fn shot_screen(
             if screen == "replay" {
                 if let Some(s) = app.songs.get(sel) {
                     toast = Some(format!(
-                        "Replay saved: data/replays/{}_hard.json",
+                        "Replay saved: data/replays/{}_hard.dmr",
                         s.id
                     ));
                 }

@@ -264,6 +264,9 @@ pub struct Text {
     /// Необязательный CJK-фолбэк: в паках встречаются японские названия
     /// (水蓮 / 削除), а в декоративных гарнитурах и Noto Latin таких глифов нет.
     cjk: Option<FaceData>,
+    /// Символьный фолбэк: ★ и подобные знаки отсутствуют в Noto Sans и в
+    /// системных шрифтах Windows, поэтому идут отдельным файлом.
+    symbol: Option<FaceData>,
 }
 
 /// Пиксельный кегль для логического размера отрисовки.
@@ -301,9 +304,11 @@ impl Text {
             }
         };
         let cjk = build_cjk(renderer);
+        let symbol = build_symbol(renderer);
         Ok(Text {
             faces: [display, serif, body],
             cjk,
+            symbol,
         })
     }
 
@@ -314,12 +319,33 @@ impl Text {
     /// Глиф с учётом фолбэка: Display → Serif → Body. Возвращает глиф,
     /// растеризованный в кегле `px`, уже лежащий в одной из страниц.
     fn glyph(&self, face: Face, px: u32, ch: char) -> Option<Glyph> {
+        // A face can claim a glyph but rasterize no ink (variable/CJK fonts do
+        // this on some platforms). Skip that empty bitmap and try the next
+        // face; whitespace legitimately has only an advance.
+        let mut empty = None;
         for f in &self.faces[face.index()..] {
             if let Some(g) = f.glyph(px, ch) {
-                return Some(g);
+                if g.w > 0 && g.h > 0 {
+                    return Some(g);
+                }
+                empty.get_or_insert(g);
+                if ch.is_whitespace() {
+                    return Some(g);
+                }
             }
         }
-        self.cjk.as_ref().and_then(|f| f.glyph(px, ch))
+        for f in self.cjk.iter().chain(self.symbol.iter()) {
+            if let Some(g) = f.glyph(px, ch) {
+                if g.w > 0 && g.h > 0 {
+                    return Some(g);
+                }
+                empty.get_or_insert(g);
+                if ch.is_whitespace() {
+                    return Some(g);
+                }
+            }
+        }
+        empty
     }
 
     fn ascent(&self, face: Face, px: u32) -> f32 {
@@ -463,6 +489,9 @@ impl Text {
         if let Some(cjk) = self.cjk.as_mut() {
             all.push(cjk);
         }
+        if let Some(symbol) = self.symbol.as_mut() {
+            all.push(symbol);
+        }
         for f in all {
             let label = f.label;
             let cache = f.cache.get_mut();
@@ -552,6 +581,27 @@ fn build_cjk(renderer: &mut Renderer) -> Option<FaceData> {
     None
 }
 
+/// ★ is absent from Noto Sans and from common Windows UI fonts; this small
+/// OFL face keeps star ratings visible on every platform.
+const SYMBOL_FONT: &str = "data/fonts/NotoSansSymbols2-Regular.ttf";
+
+fn build_symbol(renderer: &mut Renderer) -> Option<FaceData> {
+    let bytes = std::fs::read(SYMBOL_FONT).ok()?;
+    let font = Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()?;
+    if font.lookup_glyph_index('\u{2605}') == 0 {
+        return None;
+    }
+    let slots = (0..PAGES_PER_FACE)
+        .map(|_| renderer.reserve_ui_texture("font-symbol"))
+        .collect();
+    Some(FaceData {
+        font,
+        label: "font-symbol",
+        slots,
+        cache: RefCell::new(FaceCache::default()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,6 +637,16 @@ mod tests {
         }
         assert_eq!(display.lookup_glyph_index('Д'), 0);
         assert_eq!(serif.lookup_glyph_index('Д'), 0);
+    }
+
+    #[test]
+    fn bundled_symbol_font_covers_the_star_rating() {
+        assert_eq!(font("NotoSans-Regular.ttf").lookup_glyph_index('\u{2605}'), 0);
+        let symbol = font("NotoSansSymbols2-Regular.ttf");
+        assert_ne!(symbol.lookup_glyph_index('\u{2605}'), 0, "must contain ★");
+        let (m, bitmap) = symbol.rasterize('\u{2605}', 24.0);
+        assert!(m.width > 0 && m.height > 0, "★ bitmap is empty: {m:?}");
+        assert!(bitmap.iter().any(|p| *p > 0), "★ bitmap has no ink");
     }
 
     /// Кегль растра должен совпадать с размером отрисовки, а не быть

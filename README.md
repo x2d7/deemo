@@ -110,7 +110,7 @@ Play:
 | `Space` | pause / resume |
 | `↑` / `↓` | note speed (0.5–9.5) |
 | `G` | toggle note guides |
-| `F2` | save the raw input of the run to `data/replays/` |
+| `F2` | save a compact DMR3 replay to `data/replays/` (`DEEMO_REPLAY_RAW=1` for the old raw JSON) |
 | `F11` | fullscreen |
 | `Esc` | back to the library |
 | `S` (while paused) | open Settings |

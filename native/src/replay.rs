@@ -776,6 +776,8 @@ pub struct Replay {
     mouse_offset_ms: f32,
     tablet_offset_ms: f32,
     notes: Vec<Value>,
+    /// Копия нот чарта для компактного DMR3 при сохранении.
+    chart_notes: Vec<crate::chart::Note>,
     /// независимые треки в chart pos: правая рука (мышь) и левая (перо);
     /// старт, каждые ~60 мс, при сдвиге ≥0.1 pos и финальный сэмпл.
     mouse_track: Vec<TrackPoint>,
@@ -815,6 +817,7 @@ impl Replay {
             mouse_offset_ms: 0.0,
             tablet_offset_ms: 0.0,
             notes,
+            chart_notes: chart.notes.clone(),
             mouse_track: Vec::new(),
             pen_track: Vec::new(),
             started: Instant::now(),
@@ -949,15 +952,43 @@ impl Replay {
         v
     }
 
-    /// Сохранить реплей в data/replays/<song>_<diff>_<ts>.json.
-    pub fn save(&self, play: &Play) -> anyhow::Result<std::path::PathBuf> {
+    fn local_path(&self, ext: &str) -> anyhow::Result<std::path::PathBuf> {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let dir = "data/replays";
         std::fs::create_dir_all(dir)?;
-        let path = format!("{}/{}_{}_{}.json", dir, self.song_id, self.diff, ts);
+        Ok(format!("{}/{}_{}_{}.{}", dir, self.song_id, self.diff, ts, ext).into())
+    }
+
+    /// Сохранить компактный DMR3 в data/replays/<song>_<diff>_<ts>.dmr.
+    /// Сырой JSON (десятки мегабайт на плей) остаётся только для отладки:
+    /// `DEEMO_REPLAY_RAW=1`.
+    pub fn save(&self, play: &Play) -> anyhow::Result<std::path::PathBuf> {
+        if std::env::var_os("DEEMO_REPLAY_RAW").is_some() {
+            return self.save_raw(play);
+        }
+        let path = self.local_path("dmr")?;
+        let chart = Chart {
+            speed: self.speed,
+            notes: self.chart_notes.clone(),
+            links: Vec::new(),
+        };
+        let blob = dmr3_from_play(&chart, play, &self.mouse_track, &self.pen_track)
+            .ok_or_else(|| anyhow::anyhow!("chart and play note counts differ"))?;
+        std::fs::write(&path, blob.encode())?;
+        Ok(path)
+    }
+
+    /// Старый сырой JSON: вся карта, ввод и судейство. Только по
+    /// `DEEMO_REPLAY_RAW=1`.
+    pub fn save_raw(&self, play: &Play) -> anyhow::Result<std::path::PathBuf> {
+        let path = self.local_path("json")?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let events: Vec<Value> = self.events.iter().map(Self::ev_json).collect();
         let doc = json!({
             "meta": {
@@ -1516,7 +1547,7 @@ mod tests {
         };
         r.tablet(1.3, &ev);
         r.action(1.3, 1, true, 0.8, Some(Judge::Good), 20.0);
-        let path = r.save(&play).unwrap();
+        let path = r.save_raw(&play).unwrap();
         let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(doc["meta"]["song"], "testsong");
         assert_eq!(doc["meta"]["diff"], "hard");
@@ -1533,6 +1564,26 @@ mod tests {
         assert_eq!(events[4]["x_raw"], 12345);
         assert_eq!(events[4]["raw"], "a10039300000c8000000");
         assert_eq!(events[5]["judge"], "Good");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_writes_compact_dmr3_not_raw_json() {
+        let chart = chart_with(&[0.1, 0.2, 0.3]);
+        let mut play = Play::new(&chart);
+        for i in 0..chart.notes.len() {
+            judged(&mut play, i, Judge::Perfect, chart.notes[i].time + 0.01);
+        }
+        let mut r = Replay::new("testsong", "hard", "Test Song", &chart, 6.0, 0.0, 1.0, 0.75);
+        r.track_mouse(0.1, 1.0);
+        r.track_pen(0.1, -1.0);
+        let path = r.save(&play).unwrap();
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("dmr"));
+        let bytes = std::fs::read(&path).unwrap();
+        let blob = ReplayBlob::decode(&bytes).unwrap();
+        assert_eq!(blob.format, ReplayFormat::Dmr3);
+        assert_eq!(blob.note_count(), chart.notes.len());
+        assert!(bytes.len() < 512, "compact replay is {} bytes", bytes.len());
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -91,14 +91,32 @@ pub fn entries(songs: &[Song]) -> Vec<Entry> {
     out
 }
 
-/// Рейтинг строки: звезда сервера, иначе числовой уровень из `levels`.
-/// Нужен и подписям, и сортировке, и звёздному фильтру.
-pub fn entry_rating(songs: &[Song], e: Entry, stars: &crate::stars::StarMap) -> f32 {
-    let Some(song) = songs.get(e.song) else { return 0.0 };
-    if let Some(star) = crate::stars::star(stars, &song.id, song.chart_diff(e.diff)) {
-        return star;
+/// Рейтинг строки: только звезда сервера. Уровень из `levels` — не звезда
+/// (level 9 ≈ 8★), поэтому для сортировки/фильтра он не подменяет рейтинг:
+/// строки без анализа уходят в конец, а звёздный фильтр их не пропускает.
+pub fn entry_rating(songs: &[Song], e: Entry, stars: &crate::stars::StarMap) -> Option<f32> {
+    let song = songs.get(e.song)?;
+    crate::stars::star(stars, &song.id, song.chart_diff(e.diff))
+}
+
+/// `Some`-звёзды по возрастанию, строки без звезды — в конце.
+fn cmp_stars(a: Option<f32>, b: Option<f32>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
     }
-    song.chart_level(e.diff).parse::<f32>().unwrap_or(0.0)
+}
+
+/// То же по убыванию; строки без звезды всё равно в конце.
+fn cmp_stars_desc(a: Option<f32>, b: Option<f32>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
 }
 
 /// Подпись сложности в строке: `★ 9.6`, если звезда известна, иначе уровень
@@ -226,7 +244,7 @@ pub fn sort_group(
             sa.title
                 .to_lowercase()
                 .cmp(&sb.title.to_lowercase())
-                .then(ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| cmp_stars(ra, rb))
                 .then(a.song.cmp(&b.song))
                 .then(a.diff.cmp(&b.diff))
         };
@@ -247,14 +265,8 @@ pub fn sort_group(
                 .partial_cmp(&sb.duration)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(by_entry()),
-            SortBy::Difficulty => ra
-                .partial_cmp(&rb)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(by_entry()),
-            SortBy::DifficultyDesc => rb
-                .partial_cmp(&ra)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(by_entry()),
+            SortBy::Difficulty => cmp_stars(ra, rb).then(by_entry()),
+            SortBy::DifficultyDesc => cmp_stars_desc(ra, rb).then(by_entry()),
             SortBy::Score => score_of(b).cmp(&score_of(a)).then(by_entry()),
         };
         ord.then(a.song.cmp(&b.song)).then(a.diff.cmp(&b.diff))
@@ -362,12 +374,12 @@ mod tests {
         let groups = sort_group(&songs, SortBy::Difficulty, GroupBy::None, &stars, |_| 0);
         assert_eq!(
             groups[0].1,
-            vec![Entry::new(1, 0), Entry::new(1, 1), Entry::new(0, 1), Entry::new(0, 0)],
-            "1.2 < 8.4 < 9.0 (level fallback) < 9.8"
+            vec![Entry::new(1, 0), Entry::new(1, 1), Entry::new(0, 0), Entry::new(0, 1)],
+            "1.2 < 8.4 < 9.8, chart without a star last"
         );
         let groups = sort_group(&songs, SortBy::DifficultyDesc, GroupBy::None, &stars, |_| 0);
         assert_eq!(groups[0].1[0], Entry::new(0, 0), "9.8 first");
-        assert_eq!(groups[0].1.last(), Some(&Entry::new(1, 0)));
+        assert_eq!(groups[0].1.last(), Some(&Entry::new(0, 1)), "unknown last");
     }
 
     /// Title A–Z: сначала название, внутри песни — по возрастанию звезды.
@@ -407,14 +419,17 @@ mod tests {
         );
     }
 
-    /// Нет звезды — сортировка/подпись берут уровень из `levels`.
+    /// Нет звезды — подпись берёт уровень, но рейтинг остаётся неизвестным:
+    /// level 9 нельзя смешивать со звёздами в сортировке и фильтре.
     #[test]
-    fn missing_stars_fall_back_to_levels() {
+    fn missing_stars_show_level_but_do_not_claim_a_rating() {
         let songs = vec![song("a", "Alpha", "C", "A", &["7", "9"])];
         let stars = StarMap::new();
-        assert_eq!(entry_rating(&songs, Entry::new(0, 0), &stars), 7.0);
+        assert_eq!(entry_rating(&songs, Entry::new(0, 0), &stars), None);
+        assert_eq!(entry_rating_label(&songs, Entry::new(0, 0), &stars), "7");
         assert_eq!(entry_rating_label(&songs, Entry::new(0, 1), &stars), "9");
         let known = star_map(&[("a", "normal", 9.6)]);
+        assert_eq!(entry_rating(&songs, Entry::new(0, 1), &known), Some(9.6));
         assert_eq!(entry_rating_label(&songs, Entry::new(0, 1), &known), "★ 9.6");
     }
 }
@@ -450,10 +465,8 @@ pub fn filter_entries(
                         return false;
                     }
                     match star_range {
-                        Some((min, max)) => {
-                            let r = entry_rating(songs, e, stars);
-                            r >= min && r <= max
-                        }
+                        Some((min, max)) => entry_rating(songs, e, stars)
+                            .is_some_and(|r| r >= min && r <= max),
                         None => true,
                     }
                 })

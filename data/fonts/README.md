@@ -5,6 +5,7 @@ The game loads three faces at startup, from this directory:
 | File | Role |
 | --- | --- |
 | `NotoSans-Regular.ttf` | body text, HUD, Cyrillic |
+| `NotoSansSymbols2-Regular.ttf` | ★ and UI symbols |
 | `Fantique-Snails.ttf` | decorative display face (titles) |
 | `Dragon-Serial-Regular.ttf` | decorative serif face (headings) |
 
