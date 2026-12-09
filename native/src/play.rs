@@ -256,8 +256,12 @@ impl Play {
         }
     }
 
-    /// Тап в мировой точке x. Нота реагирует в пределах click-окна (300 мс),
-    /// судится по таймингу: Perfect ≤50мс, Good ≤120мс, иначе Miss.
+    /// Тап в мировой точке x. Нота ищется в пределах click-окна (300 мс) и
+    /// X-допуска, но тап вне Good (120 мс) не расходует ноту: иначе лишний
+    /// ранний/поздний тап другой рукой крадёт следующую ноту, которую игрок
+    /// через несколько миллисекунд бьёт правильно. Такая нота остаётся
+    /// нерассужденной и уходит в auto-Miss на +CLICK_WINDOW, если её так и не
+    /// сбили.
     pub fn tap(&mut self, chart: &Chart, t: f32, x: f32) -> Option<Judge> {
         let mut best: Option<(usize, f32)> = None;
         for (i, n) in chart.notes.iter().enumerate() {
@@ -276,12 +280,18 @@ impl Play {
             }
         }
         let (i, dt) = best?;
+        // A tap outside the Good window must not consume the note: an extra
+        // early/late tap from the other hand could otherwise steal a note that
+        // is about to be hit correctly (the Chocolate Missile chord cascade).
+        // Leave the note unjudged; update() will auto-miss it at +CLICK_WINDOW
+        // if no correct tap arrives.
+        if dt > self.good {
+            return None;
+        }
         let r = if dt <= self.perfect {
             Judge::Perfect
-        } else if dt <= self.good {
-            Judge::Good
         } else {
-            Judge::Miss
+            Judge::Good
         };
         let nx = note_x(chart.notes[i].pos);
         self.apply(i, r, t, nx, chart.notes[i].time);
@@ -456,6 +466,33 @@ mod tests {
         let mut p = Play::new(&c);
         assert!(p.tap(&c, 1.0, 0.0).is_some());
         assert!(p.tap(&c, 1.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn outside_good_tap_does_not_steal_the_note() {
+        let c = chart_with(&[2.0]);
+        let mut p = Play::new(&c);
+        // 150 ms early: inside CLICK but outside Good. Old code applied Miss
+        // and consumed the note; now it must be ignored.
+        assert!(p.tap(&c, 1.85, 0.0).is_none());
+        assert!(!p.states[0].judged);
+        assert_eq!(p.tap(&c, 2.0, 0.0), Some(Judge::Perfect));
+        assert_eq!(p.counts, [1, 0, 0]);
+    }
+
+    #[test]
+    fn early_center_tap_cannot_steal_a_chord_note() {
+        let mut c = chart_with(&[1.0, 1.0]);
+        c.notes[0].pos = -0.5;
+        c.notes[1].pos = 0.5;
+        let mut p = Play::new(&c);
+        // A stray 150 ms-early tap in the middle is within CLICK and X, but
+        // outside Good. It must not consume either chord note.
+        assert!(p.tap(&c, 0.85, 0.0).is_none());
+        assert!(!p.states[0].judged && !p.states[1].judged);
+        assert_eq!(p.tap(&c, 1.0, crate::stage::note_x(-0.5)), Some(Judge::Perfect));
+        assert_eq!(p.tap(&c, 1.0, crate::stage::note_x(0.5)), Some(Judge::Perfect));
+        assert_eq!(p.counts, [2, 0, 0]);
     }
 
     #[test]
