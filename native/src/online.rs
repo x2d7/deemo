@@ -553,6 +553,8 @@ mod tests {
                 TrackPoint { t: 0.25, x: 1.0 },
             ],
             right: vec![],
+            input_flags: vec![],
+            input_track: vec![],
         }
         .encode();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -95,6 +95,10 @@ pub struct Tablets {
 pub const ACTIVE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 /// Свежесть нажатия пера, при которой его эмулированная мышь игнорируется.
 pub const PEN_PRESS_GRACE: std::time::Duration = std::time::Duration::from_millis(80);
+/// A pen tap can emit its emulated mouse-up at a different X than the held
+/// mouse cursor. Do not let that release clear the mouse hold for this long
+/// after a pen press.
+pub const PEN_RELEASE_GUARD: std::time::Duration = std::time::Duration::from_millis(120);
 /// Свежесть любого репорта пера для проверки близости курсора.
 pub const PEN_REPORT_GRACE: std::time::Duration = std::time::Duration::from_millis(40);
 /// Допуск совпадения X пера и системного курсора (доля ширины окна).
@@ -151,6 +155,26 @@ pub fn pen_emulates_mouse(
         return false;
     }
     pen_emulates_motion(report, cursor_x, width)
+}
+
+/// Whether a mouse-up should be ignored because the pen is/was recently down.
+/// Two-hand play: one cursor held, the other taps with the pen; the emulated
+/// pen release at another X must not clear the held mouse.
+pub fn pen_release_is_emulated(pen_down: bool, press_recently: bool) -> bool {
+    pen_down || press_recently
+}
+
+/// Emulated mouse **press** happens while the pen is physically down. A real
+/// mouse press just after a pen tap (pen already lifted) must pass: the old
+/// filter used `press_recently` for presses too and could swallow a held mouse
+/// click for 80 ms after every pen tap.
+pub fn pen_emulates_mouse_press(
+    pen_down: bool,
+    report: Option<TabletState>,
+    cursor_x: f32,
+    width: f32,
+) -> bool {
+    pen_down && pen_emulates_motion(report, cursor_x, width)
 }
 
 /// Движение системного курсора, сгенерированное пером, — независимо от того,
@@ -822,7 +846,7 @@ mod tests {
     use super::{
         PEN_REPORT_GRACE, PEN_X_TOLERANCE, TabletState, XPPEN_PID_G640S_0906,
         XPPEN_PID_G640_0094, XPPEN_PID_G640_0914,
-        pen_emulates_motion, pen_emulates_mouse, pen_matches_cursor, parse_report,
+        pen_emulates_motion, pen_emulates_mouse, pen_emulates_mouse_press, pen_matches_cursor, pen_release_is_emulated, parse_report,
         report_is_fresh, x_max_of, xppen_supported_pid, xppen_x_max,
     };
     use std::time::{Duration, Instant};
@@ -918,6 +942,24 @@ mod tests {
         // перо нажато и отчёт свежий, но курсор ушёл на 5 % — это мышь
         assert!(!pen_emulates_mouse(true, true, Some(pen(0.55)), 640.0, w));
         assert!(!pen_emulates_mouse(true, true, Some(pen(0.45)), 640.0, w));
+    }
+
+    #[test]
+    fn a_pen_tap_cannot_clear_the_other_hand_mouse_hold() {
+        assert!(pen_release_is_emulated(false, true));
+        assert!(pen_release_is_emulated(true, false));
+        assert!(!pen_release_is_emulated(false, false));
+    }
+
+    #[test]
+    fn a_real_mouse_press_after_a_pen_lift_is_not_swallowed() {
+        let w = 1280.0;
+        // pen was pressed recently but is already up: this press is the mouse
+        assert!(!pen_emulates_mouse_press(false, Some(pen(0.5)), 640.0, w));
+        // pen is still down at the same point: this is the emulated press
+        assert!(pen_emulates_mouse_press(true, Some(pen(0.5)), 640.0, w));
+        // pen down, but the mouse clicks another hand's position
+        assert!(!pen_emulates_mouse_press(true, Some(pen(0.8)), 200.0, w));
     }
 
     #[test]

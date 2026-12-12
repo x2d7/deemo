@@ -12,6 +12,7 @@ mod bg;
 mod chart;
 mod clock;
 mod hid_desc;
+mod hitsound;
 mod library;
 mod map_offsets;
 mod math;
@@ -1132,6 +1133,15 @@ fn main() -> Result<()> {
             .cloned()
     };
 
+    // Диагностика хитсаундов: не нужен ни GPU, ни чарт.
+    if args.iter().any(|a| a == "--hitsound-test") {
+        return if hitsound::Player::self_test() {
+            Ok(())
+        } else {
+            anyhow::bail!("no hitsound output")
+        };
+    }
+
     // Диагностика планшетов: окно/GPU не нужны, лог пишется рядом с exe.
     if let Some(i) = args.iter().position(|a| a == "--tablet-probe") {
         let seconds = args
@@ -1212,6 +1222,15 @@ fn main() -> Result<()> {
             replay_path.as_deref(),
             &replay_nick,
         );
+    }
+
+    // Локальный просмотр DMR: --watch-replay <file.dmr> [--play song:diff].
+    // Song/diff можно не указывать — он выводится из имени файла.
+    if let Some(path) = get("--watch-replay") {
+        unsafe { std::env::set_var("DEEMO_WATCH_REPLAY", path) };
+    }
+    if let Some(play) = get("--play") {
+        unsafe { std::env::set_var("DEEMO_PLAY", play) };
     }
 
     if args.iter().any(|a| a == "--x11") {

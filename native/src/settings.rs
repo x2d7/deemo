@@ -55,10 +55,40 @@ pub struct Settings {
     /// громкость музыки (0..1)
     #[serde(default = "def_volume")]
     pub volume: f32,
+    /// пресет хитсаундов: 0 off, 1 click, 2 hammer, 3 mechanical, 4 room
+    #[serde(default)]
+    pub hitsound_mode: u8,
+    /// выбранный банк звуков (индекс в crate::hitsound::BANKS)
+    #[serde(default)]
+    pub hitsound_bank: u8,
+    /// тихая тональная подложка пианино (0..1), 0 = выключена
+    #[serde(default = "def_hitsound_tonal")]
+    pub hitsound_tonal: f32,
+    /// громкость механической атаки (0..1.5), 1 = как задумано
+    #[serde(default = "def_hitsound_attack")]
+    pub hitsound_attack: f32,
+    /// держать slide-цепочку активной до её конца, если окно потеряло hold
+    #[serde(default)]
+    pub slide_latch: bool,
+    /// громкость хитсаундов (0..1)
+    #[serde(default = "def_hit_volume")]
+    pub hitsound_volume: f32,
 }
 
 fn def_volume() -> f32 {
     1.0
+}
+
+fn def_hitsound_tonal() -> f32 {
+    0.15
+}
+
+fn def_hitsound_attack() -> f32 {
+    1.0
+}
+
+fn def_hit_volume() -> f32 {
+    0.65
 }
 
 fn def_xtol() -> f32 {
@@ -93,6 +123,12 @@ impl Default for Settings {
             tablet_offset_ms: 0.0,
             tablet_press_threshold: 0,
             volume: def_volume(),
+            hitsound_mode: 0,
+            hitsound_bank: 0,
+            hitsound_tonal: def_hitsound_tonal(),
+            hitsound_attack: def_hitsound_attack(),
+            slide_latch: false,
+            hitsound_volume: def_hit_volume(),
         }
     }
 }
@@ -110,11 +146,26 @@ impl Settings {
         self.tablet_offset_ms = self.tablet_offset_ms.clamp(-250.0, 250.0).round();
         self.tablet_press_threshold = self.tablet_press_threshold.clamp(0, 255);
         self.volume = (self.volume.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        self.hitsound_mode = self.hitsound_mode.min(4);
+        self.hitsound_bank = crate::hitsound::bank_index(self.hitsound_bank) as u8;
+        self.hitsound_tonal = (self.hitsound_tonal.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        self.hitsound_attack = (self.hitsound_attack.clamp(0.0, 1.5) * 20.0).round() / 20.0;
+        self.hitsound_volume =
+            (self.hitsound_volume.clamp(0.0, 1.0) * 100.0).round() / 100.0;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hitsound_offset_clamps_in_ms_not_seconds() {
+        assert!((super::hitsound_offset_seconds(15.0) - 0.015).abs() < 1e-6);
+        assert!((super::hitsound_offset_seconds(-30.0) + 0.030).abs() < 1e-6);
+        assert!((super::hitsound_offset_seconds(1000.0) - 0.100).abs() < 1e-6);
+        assert!((super::hitsound_offset_seconds(-1000.0) + 0.060).abs() < 1e-6);
+        assert_eq!(super::hitsound_offset_seconds(f32::NAN), 0.0);
+    }
+
     use super::*;
 
     /// Новые опции по умолчанию выключены; старый settings.json без них
@@ -135,6 +186,23 @@ mod tests {
         let text = serde_json::to_string(&on).unwrap();
         let back: Settings = serde_json::from_str(&text).unwrap();
         assert!(back.line_cursor && back.rmb_pen_press);
+
+        let hs = Settings {
+            hitsound_mode: 3,
+            hitsound_bank: 4,
+            hitsound_tonal: 0.25,
+            hitsound_attack: 0.8,
+            slide_latch: true,
+            hitsound_volume: 0.4,
+            ..Settings::default()
+        };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&hs).unwrap()).unwrap();
+        assert_eq!(back.hitsound_mode, 3);
+        assert_eq!(back.hitsound_bank, 4);
+        assert!((back.hitsound_tonal - 0.25).abs() < 1e-6);
+        assert!((back.hitsound_attack - 0.8).abs() < 1e-6);
+        assert!(back.slide_latch);
+        assert!((back.hitsound_volume - 0.4).abs() < 1e-6);
     }
 }
 
@@ -143,6 +211,40 @@ fn def_true() -> bool {
 }
 
 const PATH: &str = "data/settings.json";
+
+/// Per-song piano-tone overrides: `"song:diff" -> tonal 0..1`.
+/// A song that already has the same piano line (rac05, AD:PIANO) can be kept
+/// quieter while the rest keep the global value.
+/// Per-song hitsound timing offset in ms (positive = play later). Used when
+/// the chart grid sits slightly before/after the audio; it affects only the
+/// click/tonal layer, not judgement or note visuals.
+/// Clamp and convert a per-song offset from milliseconds to seconds.
+pub fn hitsound_offset_seconds(ms: f32) -> f32 {
+    if !ms.is_finite() {
+        return 0.0;
+    }
+    ms.clamp(-60.0, 100.0) / 1000.0
+}
+
+pub fn load_song_offsets() -> std::collections::HashMap<String, f32> {
+    std::fs::read_to_string("data/hitsound_offsets.json")
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn load_song_tonal() -> std::collections::HashMap<String, f32> {
+    std::fs::read_to_string("data/hitsound_songs.json")
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_song_tonal(map: &std::collections::HashMap<String, f32>) {
+    if let Ok(t) = serde_json::to_string_pretty(map) {
+        let _ = std::fs::write("data/hitsound_songs.json", t + "\n");
+    }
+}
 
 pub fn load() -> Settings {
     let mut s: Settings = std::fs::read_to_string(PATH)

@@ -7,7 +7,7 @@ use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::audio::MusicPlayer;
@@ -34,6 +34,7 @@ struct Gfx {
     config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
     music: MusicPlayer,
+    hitsounds: Option<crate::hitsound::Player>,
 }
 
 enum Mode {
@@ -308,6 +309,24 @@ pub fn cursor_marker_press(
 /// Первый позиционный аргумент — файл пака (`.deemopack`/`.zip`), который
 /// надо поставить при старте, как drag & drop. Флаги (`-…`) и чужие пути
 /// игнорируются молча: `deemo --x11 song.chart.json` остаётся обычным запуском.
+/// Infer (song, diff) from a local replay file name:
+/// `<song_id>_<diff>_<timestamp>.dmr`. Longest id wins so ids with `_` work.
+pub fn replay_song_diff(songs: &[crate::library::Song], stem: &str) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize, usize)> = None;
+    for (si, song) in songs.iter().enumerate() {
+        for (di, chart) in song.charts.iter().enumerate() {
+            let prefix = format!("{}_{}", song.id, chart.diff);
+            if stem == prefix || stem.starts_with(&(prefix.clone() + "_")) {
+                let n = prefix.len();
+                if best.map(|(_, _, len)| n > len).unwrap_or(true) {
+                    best = Some((si, di, n));
+                }
+            }
+        }
+    }
+    best.map(|(si, di, _)| (si, di))
+}
+
 pub fn pack_path_from_args(args: &[String]) -> Option<std::path::PathBuf> {
     let arg = args.iter().skip(1).find(|a| !a.starts_with('-'))?;
     let path = if arg.starts_with("file://") {
@@ -536,6 +555,16 @@ pub struct App {
     tablet_press_threshold: i32,
     /// громкость музыки 0..1 (настройка) и текущий множитель сцены (игра/превью)
     volume: f32,
+    hitsound_mode: u8,
+    hitsound_bank: u8,
+    hitsound_tonal: f32,
+    hitsound_attack: f32,
+    slide_latch: bool,
+    song_tonal: std::collections::HashMap<String, f32>,
+    song_offsets: std::collections::HashMap<String, f32>,
+    hitsound_volume: f32,
+    /// cooldown for rebuilding a stream the backend reported dead
+    hs_retry_at: Option<Instant>,
     music_gain: f32,
     /// фоновая загрузка полноразмерного арта выбранной песни
     full_rx: Option<Receiver<(String, u32, u32, Vec<u8>)>>,
@@ -570,6 +599,8 @@ pub struct App {
     auto_shot: Option<(String, Instant)>,
     auto_shot_delay: f32,
     pending_play: Option<(usize, usize)>,
+    /// bytes of a local DMR to watch instead of playing
+    pending_watch: Option<Vec<u8>>,
     /// `.deemopack` из первого аргумента: ставим после открытия окна, чтобы
     /// тост «Installed …» не истёк за время инициализации GPU.
     startup_pack: Option<std::path::PathBuf>,
@@ -610,16 +641,47 @@ const DIM: [f32; 4] = [1.0, 1.0, 1.0, 0.6];
 /// Хвост после последней ноты в просмотре реплея (сек): эффект попадания и
 /// затухание успевают доиграть, результат не показывается.
 const REPLAY_TAIL: f32 = 1.5;
+/// Replay watch processes notes at frame boundaries. Applying them 40 ms
+/// early lets the hitsound scheduler put the click/tonal voice exactly on the
+/// chart note instead of up to one frame + shader latency late. `replay_hit`
+/// keeps the recorded `hit_time`, so judgement effects stay on the note.
+const REPLAY_SOUND_LEAD: f32 = 0.04;
 
 impl App {
     fn new() -> Result<App> {
         let songs = library::load()?;
-        let pending_play = std::env::var("DEEMO_PLAY").ok().and_then(|v| {
-            let (id, diff) = v.split_once(':')?;
-            let si = songs.iter().position(|s| s.id == id)?;
-            let di = songs[si].charts.iter().position(|c| c.diff == diff).unwrap_or(0);
-            Some((si, di))
+        let watch_path = std::env::var("DEEMO_WATCH_REPLAY").ok().or_else(|| {
+            std::env::args().skip(1).find(|a| {
+                !a.starts_with('-') && a.to_ascii_lowercase().ends_with(".dmr")
+            })
         });
+        // Desktop files pass file:///…; accept it like a plain path.
+        let watch_path = watch_path.map(|p| {
+            file_uri_to_path(&p)
+                .map(|pb| pb.to_string_lossy().into_owned())
+                .unwrap_or(p)
+        });
+        let pending_watch = watch_path.as_ref().and_then(|p| std::fs::read(p).ok());
+        let pending_play = std::env::var("DEEMO_PLAY")
+            .ok()
+            .and_then(|v| {
+                let (id, diff) = v.split_once(':')?;
+                let si = songs.iter().position(|s| s.id == id)?;
+                let di = songs[si]
+                    .charts
+                    .iter()
+                    .position(|c| c.diff == diff)
+                    .unwrap_or(0);
+                Some((si, di))
+            })
+            .or_else(|| {
+                // Infer song/diff from a local replay name:
+                // <song_id>_<diff>_<timestamp>.dmr
+                let stem = std::path::Path::new(watch_path.as_ref()?)
+                    .file_stem()?
+                    .to_str()?;
+                replay_song_diff(&songs, stem)
+            });
         let settings = crate::settings::load();
         let preselect = std::env::var("DEEMO_SELECT")
             .ok()
@@ -723,6 +785,15 @@ impl App {
             tablet_offset_ms: settings.tablet_offset_ms,
             tablet_press_threshold: settings.tablet_press_threshold,
             volume: settings.volume,
+            hitsound_mode: settings.hitsound_mode.min(4),
+            hitsound_bank: crate::hitsound::bank_index(settings.hitsound_bank) as u8,
+            hitsound_tonal: settings.hitsound_tonal,
+            hitsound_attack: settings.hitsound_attack,
+            slide_latch: settings.slide_latch,
+            song_tonal: crate::settings::load_song_tonal(),
+            song_offsets: crate::settings::load_song_offsets(),
+            hitsound_volume: settings.hitsound_volume,
+            hs_retry_at: None,
             music_gain: 1.0,
             tablets: None,
             gaomon_was_pressed: false,
@@ -736,6 +807,7 @@ impl App {
             mouse_x: 0.0,
             cursor_grabbed: false,
             pending_play,
+            pending_watch,
             startup_pack: None,
             cursor: [0.0, 0.0],
             auto_shot: std::env::var("DEEMO_AUTOSHOT").ok().map(|p| (p, Instant::now())),
@@ -780,7 +852,7 @@ impl App {
     }
 
     fn thumb_path(&self, song: usize) -> Option<String> {
-        let p = self.songs.get(song)?.cover.as_ref()?;
+        let p = self.songs[song].cover.as_ref()?;
         Some(p.replace("data/covers/", "data/covers_thumb/"))
     }
 
@@ -792,7 +864,7 @@ impl App {
 
     /// Полноразмерный арт песни для задника (ленивая фоновая загрузка).
     fn full_cover(&mut self, song: usize) -> Option<usize> {
-        let path = self.songs.get(song)?.cover.clone()?;
+        let path = self.songs[song].cover.clone()?;
         if let Some(&h) = self.covers.get(&path) {
             return Some(h);
         }
@@ -1280,18 +1352,25 @@ impl App {
     /// надо игнорировать, иначе в игре получается двойной удар (hidraw +
     /// эмулированный клик). udev-правило намеренно не ставим: оно сломало бы
     /// планшет для всей системы.
-    fn pen_emulated_mouse_at(&self, x: f32) -> bool {
+    fn pen_emulated_mouse_at(&self, x: f32, pressed: bool) -> bool {
         let Some(tablets) = self.tablets.as_ref() else {
             return false;
         };
         let (w, _) = self.size();
-        crate::tablet::pen_emulates_mouse(
-            tablets.pen_pressed_within(crate::tablet::PEN_PRESS_GRACE),
-            tablets.pen_down(),
-            tablets.pen_report_within(crate::tablet::PEN_REPORT_GRACE),
-            x,
-            w as f32,
-        )
+        let report = tablets.pen_report_within(crate::tablet::PEN_REPORT_GRACE);
+        if pressed {
+            // Emulated presses only exist while the pen is down. A real mouse
+            // press right after a pen tap must not be swallowed.
+            crate::tablet::pen_emulates_mouse_press(tablets.pen_down(), report, x, w as f32)
+        } else {
+            crate::tablet::pen_emulates_mouse(
+                tablets.pen_pressed_within(crate::tablet::PEN_PRESS_GRACE),
+                tablets.pen_down(),
+                report,
+                x,
+                w as f32,
+            )
+        }
     }
 
     /// Движение системного курсора от пера: глушим при любом свежем отчёте,
@@ -1356,6 +1435,7 @@ impl App {
             let src = if aim.device == PressDevice::Pen { 1 } else { 0 };
             r.action(tj, src, true, aim.x, judge, err);
         }
+        self.flush_hitsounds();
     }
 
     fn to_library(&mut self) {
@@ -1445,7 +1525,48 @@ impl App {
     }
 
     fn on_drop_file(&mut self, path: std::path::PathBuf) {
-        self.install_pack_path(&path);
+        let is_dmr = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dmr"));
+        if is_dmr {
+            self.open_replay_path(&path);
+        } else {
+            self.install_pack_path(&path);
+        }
+    }
+
+    /// Open a local `.dmr` as a watch-mode replay (drag & drop / file open).
+    fn open_replay_path(&mut self, path: &std::path::Path) {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.toast = Some((format!("Replay: {e}"), Instant::now()));
+                return;
+            }
+        };
+        let blob = match crate::replay::ReplayBlob::decode(&bytes) {
+            Ok(b) => b,
+            Err(e) => {
+                self.toast = Some((format!("Replay: {e}"), Instant::now()));
+                return;
+            }
+        };
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let target = replay_song_diff(&self.songs, stem).or_else(|| {
+            // Unknown file name: use the library selection if its chart matches.
+            match self.mode {
+                Mode::Library { selected: Some(e), .. } => Some((e.song, e.diff)),
+                _ => None,
+            }
+        });
+        let Some((si, di)) = target else {
+            self.toast = Some(("Replay: unknown chart".into(), Instant::now()));
+            return;
+        };
+        if let Err(e) = self.start_play_impl(si, di, Some(("replay", &blob))) {
+            self.toast = Some((format!("Replay: {e}"), Instant::now()));
+        }
     }
 
     /// Поставить пак из готового пути (drag & drop, диалог, инбокс).
@@ -1680,7 +1801,20 @@ impl App {
         };
         if play {
             if self.mouse_absolute {
-                let _ = g.window.set_cursor_grab(winit::window::CursorGrabMode::None);
+                // Absolute aim still needs the pointer to stay inside the play
+                // area, otherwise it can be moved onto the other monitor and
+                // the horizontal position freezes at the edge.
+                if let Err(e) = g
+                    .window
+                    .set_cursor_grab(winit::window::CursorGrabMode::Confined)
+                {
+                    eprintln!("[cursor] confine failed: {e}; trying lock");
+                    // No pointer confinement on this backend: lock the pointer
+                    // so it at least cannot leave the game window.
+                    if let Err(e) = g.window.set_cursor_grab(winit::window::CursorGrabMode::Locked) {
+                        eprintln!("[cursor] lock failed: {e}");
+                    }
+                }
                 self.cursor_grabbed = false;
             } else {
                 let _ = g.window.set_cursor_grab(winit::window::CursorGrabMode::Locked);
@@ -1692,6 +1826,55 @@ impl App {
             let _ = g.window.set_cursor_grab(winit::window::CursorGrabMode::None);
             g.window.set_cursor_visible(true);
             self.cursor_grabbed = false;
+        }
+    }
+}
+
+/// Queue/play hitsounds for every note judged since the previous drain. Used
+/// by live play and by the replay driver, so watch mode is not silent.
+fn drain_hit_notes(
+    g: &Gfx,
+    chart: &Chart,
+    play: &mut Play,
+    t: f32,
+    mode: crate::hitsound::Mode,
+    volume: f32,
+    tonal: f32,
+    attack: f32,
+    offset: f32,
+) {
+    if mode == crate::hitsound::Mode::Off {
+        play.take_hit_notes();
+        return;
+    }
+    let Some(hs) = g.hitsounds.as_ref() else {
+        play.take_hit_notes();
+        return;
+    };
+    for index in play.take_hit_notes() {
+        if std::env::var_os("DEEMO_HS_DEBUG").is_some() {
+            if let Some(n) = chart.notes.get(index) {
+                eprintln!("[hs] hit {} {:?} note_t={:.3} now={:.3}", index, n.kind, n.time, t);
+            }
+        }
+        let note_time = chart.notes.get(index).map(|n| n.time).unwrap_or(t);
+        let delay = (crate::hitsound::delay_to_note(note_time, t) + offset).max(0.0);
+        if let Some((sample, gain, pan)) = crate::hitsound::choose(mode, chart, index) {
+            hs.play_at(sample, gain * volume * attack, pan, delay);
+        }
+        if let Some((sample, gain, pan)) = crate::hitsound::body_layer(mode, chart, index) {
+            hs.play_at(sample, gain * volume * attack, pan, delay);
+        }
+        if tonal > 0.0 {
+            for ev in crate::hitsound::tonal_events(chart, index, tonal, t) {
+                hs.play_piano(
+                    ev.midi,
+                    ev.gain * volume,
+                    ev.pan,
+                    ev.delay + offset,
+                    ev.dur,
+                );
+            }
         }
     }
 }
@@ -1744,6 +1927,17 @@ impl ApplicationHandler for App {
         self.fade_x_ui = fx;
         self.fade_y_ui = fy;
         let music = MusicPlayer::new().expect("audio");
+        let hitsounds = crate::hitsound::Player::new(self.hitsound_bank);
+        if hitsounds.is_none() {
+            eprintln!(
+                "[hitsound] disabled at startup (mode {}), check data/hitsounds",
+                self.hitsound_mode
+            );
+            self.toast = Some((
+                "Hitsounds unavailable: audio output is not available".into(),
+                Instant::now(),
+            ));
+        }
         renderer.set_ui_size(config.width, config.height);
         self.fps_last = Instant::now();
         self.frames = 0;
@@ -1762,12 +1956,28 @@ impl ApplicationHandler for App {
             config,
             renderer,
             music,
+            hitsounds,
         });
         if let Some(path) = self.startup_pack.take() {
             self.install_pack_path(&path);
         }
         if let Some((s, d)) = self.pending_play.take() {
-            self.start_play(s, d);
+            if let Some(bytes) = self.pending_watch.take() {
+                match crate::replay::ReplayBlob::decode(&bytes) {
+                    Ok(blob) => {
+                        if let Err(e) = self.start_play_impl(s, d, Some(("replay", &blob))) {
+                            self.toast = Some((format!("Replay: {e}"), Instant::now()));
+                            self.start_play(s, d);
+                        }
+                    }
+                    Err(e) => {
+                        self.toast = Some((format!("Replay: {e}"), Instant::now()));
+                        self.start_play(s, d);
+                    }
+                }
+            } else {
+                self.start_play(s, d);
+            }
         }
         self.spawn_cover_preloader();
         self.tablets = Some(crate::tablet::Tablets::new(
@@ -1805,6 +2015,17 @@ impl ApplicationHandler for App {
                     g.config.height = size.height.max(1);
                     g.surface.configure(&g.renderer.device, &g.config);
                     g.renderer.set_ui_size(g.config.width, g.config.height);
+                }
+            }
+            WindowEvent::CursorEntered { .. } => {
+                // A click that only focuses an unfocused window can be
+                // swallowed by the WM: the player holds the button, the game
+                // never sees MouseInput::Pressed, and held slides miss. Focus
+                // as soon as the pointer enters the play field.
+                if matches!(self.mode, Mode::Play { .. }) {
+                    if let Some(g) = self.gfx.as_ref() {
+                        let _ = g.window.focus_window();
+                    }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -1848,6 +2069,14 @@ impl ApplicationHandler for App {
                     self.set_play_cursor(true);
                 }
             }
+            WindowEvent::Focused(false) => {
+                // Не держим указатель в захвате, когда окно потеряло фокус:
+                // иначе alt-tab оставляет курсор запертым в игре.
+                if let Some(g) = self.gfx.as_ref() {
+                    let _ = g.window.set_cursor_grab(winit::window::CursorGrabMode::None);
+                }
+                self.cursor_grabbed = false;
+            }
             WindowEvent::HoveredFile(_) => {
                 self.toast = Some(("Drop .deemopack or a pack folder to install".into(), Instant::now()));
             }
@@ -1857,11 +2086,25 @@ impl ApplicationHandler for App {
                 // Перо дублирует мышь через libinput/OTD. Свежий нажим пера,
                 // нажатое перо или курсор рядом с пером — значит клик пришёл
                 // от пера: не трогаем кнопки, on_click и реплей.
-                if self.pen_emulated_mouse_at(self.system_cursor[0]) {
+                if self.pen_emulated_mouse_at(
+                    self.system_cursor[0],
+                    state == ElementState::Pressed,
+                ) {
                     return;
                 }
                 match button {
                     MouseButton::Left => {
+                        if state == ElementState::Released
+                            && self.tablets.as_ref().is_some_and(|t| {
+                                crate::tablet::pen_release_is_emulated(
+                                    t.pen_down(),
+                                    t.pen_pressed_within(crate::tablet::PEN_RELEASE_GUARD),
+                                )
+                            })
+                        {
+                            // Pen tap release at another X; keep the held mouse.
+                            return;
+                        }
                         self.left_held = state == ElementState::Pressed;
                         let t = match &self.mode {
                             Mode::Play { clock, .. } => {
@@ -1892,7 +2135,35 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed {
-                    self.on_key(event.logical_key, event_loop);
+                    // H на русской раскладке — это «р», поэтому ON/OFF
+                    // переключаем и по физической клавише.
+                    let logical_h = matches!(&event.logical_key, Key::Character(c) if c.as_str() == "h");
+                    let logical_b = matches!(&event.logical_key, Key::Character(c) if c.as_str() == "b");
+                    let logical_t = matches!(&event.logical_key, Key::Character(c) if c.as_str() == "t");
+                    let playing = self.settings.is_none()
+                        && !matches!(self.mode, Mode::Library { .. } | Mode::Login { .. });
+                    if !logical_h
+                        && playing
+                        && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyH))
+                    {
+                        if self.key_mods.shift_key() {
+                            self.cycle_hitsound_volume();
+                        } else {
+                            self.cycle_hitsound_profile(1);
+                        }
+                    } else if !logical_b
+                        && playing
+                        && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyB))
+                    {
+                        self.cycle_hitsounds();
+                    } else if !logical_t
+                        && playing
+                        && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyT))
+                    {
+                        self.cycle_hitsound_tonal(self.key_mods.shift_key());
+                    } else {
+                        self.on_key(event.logical_key, event_loop);
+                    }
                 }
             }
             WindowEvent::RedrawRequested => self.redraw(),
@@ -2165,6 +2436,29 @@ impl App {
                 self.note_guides = !self.note_guides;
                 self.save_settings();
             }
+            // H — цикл хитсаундов: OFF → CLICK → HAMMER → MECHANICAL → ROOM;
+            // Shift+H — громкость 35/55/75/95%.
+            Key::Character(c)
+                if c.as_str() == "h" && !matches!(self.mode, Mode::Library { .. }) =>
+            {
+                if self.key_mods.shift_key() {
+                    self.cycle_hitsound_volume();
+                } else {
+                    self.cycle_hitsound_profile(1);
+                }
+            }
+            // B — базовый звук (банк), H — ON/OFF, Shift+H — громкость, T — тон.
+            Key::Character(c)
+                if c.as_str() == "b" && !matches!(self.mode, Mode::Library { .. }) =>
+            {
+                self.cycle_hitsounds();
+            }
+            // T — тихая тональная подложка, Shift+T — её громкость
+            Key::Character(c)
+                if c.as_str() == "t" && !matches!(self.mode, Mode::Library { .. }) =>
+            {
+                self.cycle_hitsound_tonal(self.key_mods.shift_key());
+            }
             // ввод поискового запроса в библиотеке обрабатывается выше, до
             // игровых хоткеев: здесь печатные символы уже не нужны, а фильтр
             // `is_alphanumeric` выбрасывал пунктуацию (см. push_search_text).
@@ -2223,6 +2517,12 @@ impl App {
             tablet_offset_ms: self.tablet_offset_ms,
             tablet_press_threshold: self.tablet_press_threshold,
             volume: self.volume,
+            hitsound_mode: self.hitsound_mode,
+            hitsound_bank: self.hitsound_bank,
+            hitsound_tonal: self.hitsound_tonal,
+            hitsound_attack: self.hitsound_attack,
+            slide_latch: self.slide_latch,
+            hitsound_volume: self.hitsound_volume,
         };
         s.sanitize();
         s
@@ -2245,6 +2545,237 @@ impl App {
             self.mouse_offset_ms + self.map_local_ms(crate::map_offsets::MOUSE),
             self.tablet_offset_ms + self.map_local_ms(crate::map_offsets::TABLET),
         )
+    }
+
+    fn song_key(&self) -> String {
+        format!("{}:{}", self.play_key.0, self.play_key.1)
+    }
+
+    /// Effective piano-tone level for the current chart: per-song override,
+    /// else the global setting.
+    /// Per-song hitsound delay in seconds (not judgement). Positive = later.
+    fn current_hitsound_offset(&self) -> f32 {
+        let key = self.song_key();
+        crate::settings::hitsound_offset_seconds(
+            self.song_offsets.get(&key).copied().unwrap_or(0.0),
+        )
+    }
+
+    fn current_tonal(&self) -> f32 {
+        let key = self.song_key();
+        self.song_tonal
+            .get(&key)
+            .copied()
+            .unwrap_or(self.hitsound_tonal)
+            .clamp(0.0, 1.0)
+    }
+
+    /// Cycle hitsound profile (or its volume with Shift) and immediately play
+    /// a preview, so switching is audible even before the next note.
+    fn cycle_hitsound_volume(&mut self) {
+        const STEPS: [f32; 4] = [0.35, 0.55, 0.75, 0.95];
+        let pos = STEPS
+            .iter()
+            .position(|v| (v - self.hitsound_volume).abs() < 0.05)
+            .map(|i| (i + 1) % STEPS.len())
+            .unwrap_or(0);
+        self.hitsound_volume = STEPS[pos];
+        self.toast = Some((
+            format!("Hitsound volume: {:.0}%", self.hitsound_volume * 100.0),
+            Instant::now(),
+        ));
+        self.save_settings();
+    }
+
+    fn cycle_hitsound_tonal(&mut self, shift: bool) {
+        let playing = matches!(self.mode, Mode::Play { .. });
+        let cur = if playing {
+            self.current_tonal()
+        } else {
+            self.hitsound_tonal
+        };
+        let next = if shift {
+            const STEPS: [f32; 5] = [0.05, 0.10, 0.15, 0.20, 0.0];
+            let pos = STEPS
+                .iter()
+                .position(|v| (v - cur).abs() < 0.01)
+                .map(|i| (i + 1) % STEPS.len())
+                .unwrap_or(0);
+            STEPS[pos]
+        } else if cur > 0.0 {
+            0.0
+        } else {
+            0.15
+        };
+        if playing {
+            let key = self.song_key();
+            self.song_tonal.insert(key, next);
+            crate::settings::save_song_tonal(&self.song_tonal);
+        } else {
+            self.hitsound_tonal = next;
+            self.save_settings();
+        }
+        self.toast = Some((
+            if next > 0.0 {
+                format!(
+                    "Piano tone{}: {:.0}%",
+                    if playing { " (song)" } else { "" },
+                    next * 100.0
+                )
+            } else {
+                "Piano tone: OFF".into()
+            },
+            Instant::now(),
+        ));
+    }
+
+    fn cycle_hitsound_profile(&mut self, _dir: i32) {
+        // One instrument now: H is a simple ON/OFF, B chooses the base sound.
+        self.hitsound_mode = if self.hitsound_mode == 0 { 2 } else { 0 };
+        let mode = crate::hitsound::Mode::from_u8(self.hitsound_mode);
+        self.toast = Some((
+            format!("Hitsounds: {}", if mode == crate::hitsound::Mode::Off { "OFF" } else { "ON" }),
+            Instant::now(),
+        ));
+        self.preview_hitsound(mode);
+        self.save_settings();
+    }
+
+    fn cycle_hitsounds(&mut self) {
+        let n = crate::hitsound::BANKS.len() as u8;
+        self.hitsound_bank = (self.hitsound_bank + 1) % n;
+        self.rebuild_hitsounds();
+        let label = crate::hitsound::bank_label(self.hitsound_bank);
+        self.toast = Some((format!("Hitsound bank: {label}"), Instant::now()));
+        self.preview_bank();
+        self.save_settings();
+    }
+
+    /// Rebuild the hitsound stream if the backend killed it mid-song. A dead
+    /// cpal/ALSA stream otherwise stays silent until the game is restarted.
+    fn ensure_hitsounds(&mut self) {
+        let now = Instant::now();
+        if self.hs_retry_at.is_some_and(|t| now < t) {
+            return;
+        }
+        let failed = self
+            .gfx
+            .as_ref()
+            .and_then(|g| g.hitsounds.as_ref())
+            .is_some_and(|h| h.failed());
+        if !failed {
+            return;
+        }
+        self.hs_retry_at = Some(now + std::time::Duration::from_secs(2));
+        let player = crate::hitsound::Player::new(self.hitsound_bank);
+        eprintln!("[hitsound] stream restarted: {}", player.is_some());
+        if let Some(g) = self.gfx.as_mut() {
+            g.hitsounds = player;
+        }
+    }
+
+    fn preview_hitsound(&mut self, mode: crate::hitsound::Mode) {
+        // The device may have been busy when the game started; try once more
+        // before reporting that the preset is silent.
+        if self.gfx.as_ref().is_some_and(|g| g.hitsounds.is_none()) {
+            let player = crate::hitsound::Player::new(self.hitsound_bank);
+            if let Some(g) = self.gfx.as_mut() {
+                g.hitsounds = player;
+            }
+        }
+        if let Some((sample, gain)) = crate::hitsound::preview(mode) {
+            let volume = self.hitsound_volume.clamp(0.0, 1.0);
+            if let Some(hs) = self.gfx.as_ref().and_then(|g| g.hitsounds.as_ref()) {
+                hs.play(sample, gain * volume, 0.0);
+            }
+        }
+    }
+
+    /// Load the selected bank into the mixer (dropping the old stream).
+    fn rebuild_hitsounds(&mut self) {
+        let player = crate::hitsound::Player::new(self.hitsound_bank);
+        if let Some(g) = self.gfx.as_mut() {
+            g.hitsounds = player;
+        }
+    }
+
+    /// Audition all five slots of the current bank, left to right in time.
+    fn preview_bank(&self) {
+        let volume = self.hitsound_volume.clamp(0.0, 1.0);
+        if let Some(hs) = self.gfx.as_ref().and_then(|g| g.hitsounds.as_ref()) {
+            for (i, sample) in [
+                crate::hitsound::Sample::Key,
+                crate::hitsound::Sample::HammerSoft,
+                crate::hitsound::Sample::HammerHard,
+                crate::hitsound::Sample::Pedal,
+                crate::hitsound::Sample::Slide,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                hs.play_at(sample, 0.55 * volume, 0.0, i as f32 * 0.16);
+            }
+        }
+    }
+
+
+    /// Drain notes hit by the mouse event that just happened and play their
+    /// hitsounds immediately; the per-frame drain would add up to one frame of
+    /// input-to-sound delay.
+    fn flush_hitsounds(&mut self) {
+        let mode = crate::hitsound::Mode::from_u8(self.hitsound_mode);
+        let volume = self.hitsound_volume.clamp(0.0, 1.0);
+        let tonal = self.current_tonal();
+        let hs_offset = self.current_hitsound_offset();
+        let attack = self.hitsound_attack.clamp(0.0, 1.5);
+        let now = match &self.mode {
+            // The mouse event can arrive between frames: extrapolate from the
+            // last clock anchor instead of using the previous frame's value.
+            Mode::Play { clock, .. } => clock.wall_to_time(Instant::now()),
+            _ => return,
+        };
+        let (plays, tones): (
+            Vec<(crate::hitsound::Sample, f32, f32, f32)>,
+            Vec<crate::hitsound::Tonal>,
+        ) = {
+            let Mode::Play { chart, play, .. } = &mut self.mode else {
+                return;
+            };
+            let notes = play.take_hit_notes();
+            let mut plays = Vec::new();
+            let mut tones = Vec::new();
+            if mode != crate::hitsound::Mode::Off {
+                for i in notes {
+                    let note_time = chart.notes.get(i).map(|n| n.time).unwrap_or(now);
+                    let delay = (crate::hitsound::delay_to_note(note_time, now) + hs_offset)
+                        .max(0.0);
+                    if let Some((sample, gain, pan)) = crate::hitsound::choose(mode, chart, i) {
+                        plays.push((sample, gain * volume * attack, pan, delay));
+                    }
+                    if let Some((sample, gain, pan)) = crate::hitsound::body_layer(mode, chart, i) {
+                        plays.push((sample, gain * volume * attack, pan, delay));
+                    }
+                    if tonal > 0.0 {
+                        for mut ev in crate::hitsound::tonal_events(chart, i, tonal, now) {
+                            ev.delay = (ev.delay + hs_offset).max(0.0);
+                            tones.push(ev);
+                        }
+                    }
+                }
+            }
+            (plays, tones)
+        };
+        if std::env::var_os("DEEMO_HS_DEBUG").is_some() {
+            eprintln!("[hs] flush mode={} plays={} tones={}", mode.as_u8(), plays.len(), tones.len());
+        }
+        if let Some(hs) = self.gfx.as_ref().and_then(|g| g.hitsounds.as_ref()) {
+            for (sample, gain, pan, delay) in plays {
+                hs.play_at(sample, gain, pan, delay);
+            }
+            for ev in tones {
+                hs.play_piano(ev.midi, ev.gain * volume, ev.pan, ev.delay, ev.dur);
+            }
+        }
     }
 
     fn apply_music_volume(&self) {
@@ -2270,6 +2801,20 @@ impl App {
         self.tablet_offset_ms = s.tablet_offset_ms;
         self.tablet_press_threshold = s.tablet_press_threshold;
         self.volume = s.volume;
+        let old_mode = self.hitsound_mode;
+        let old_bank = self.hitsound_bank;
+        self.hitsound_mode = s.hitsound_mode.min(4);
+        self.hitsound_bank = crate::hitsound::bank_index(s.hitsound_bank) as u8;
+        self.hitsound_tonal = s.hitsound_tonal;
+        self.hitsound_attack = s.hitsound_attack;
+        self.slide_latch = s.slide_latch;
+        self.hitsound_volume = s.hitsound_volume;
+        if old_bank != self.hitsound_bank {
+            self.rebuild_hitsounds();
+            self.preview_bank();
+        } else if old_mode != self.hitsound_mode {
+            self.preview_hitsound(crate::hitsound::Mode::from_u8(self.hitsound_mode));
+        }
         if self.fullscreen != s.fullscreen {
             self.set_fullscreen(s.fullscreen);
         }
@@ -2758,7 +3303,7 @@ impl App {
     /// Up/Down по плоскому списку чартов. Ctrl+Up/Down не трогаем — это
     /// прежний хоткей скорости.
     fn list_key_move(&mut self, key: &winit::keyboard::Key) -> bool {
-        use winit::keyboard::{Key, NamedKey};
+        use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
         if self.key_mods.control_key() {
             return false;
         }
@@ -2791,7 +3336,7 @@ impl App {
 
     /// Быстрая навигация по списку с клавиатуры (Home/End/PageUp/PageDown).
     fn list_key_nav(&mut self, key: &winit::keyboard::Key) -> bool {
-        use winit::keyboard::{Key, NamedKey};
+        use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
         let view_h = self.list_view_h();
         let max_scroll = (self.total_h - view_h).max(0.0);
         let page = (view_h * 0.85).max(1.0);
@@ -2906,6 +3451,7 @@ impl App {
                 let src = if aim.device == PressDevice::Pen { 1 } else { 0 };
                 r.action(tj, src, true, aim.x, judge, err_ms);
             }
+            self.flush_hitsounds();
             return;
         }
         if matches!(self.mode, Mode::Result { .. }) {
@@ -3087,8 +3633,11 @@ impl App {
         } else {
             (mouse_aim(self.mouse_x), mouse_aim(self.mouse_x))
         };
+        self.ensure_hitsounds();
         let mut to_result = None;
         let mut replay_done = false;
+        let tonal = self.current_tonal();
+        let hs_offset = self.current_hitsound_offset();
         if let Mode::Play { chart, play, paused, song, diff, clock, music_on, driver } = &mut self.mode {
             if !*paused {
                 let g = self.gfx.as_ref().unwrap();
@@ -3101,7 +3650,10 @@ impl App {
                 if let Some(driver) = driver {
                     // просмотр реплея: только записанные ноты, ввода и авто-Miss
                     // нет; после последней ноты (+хвост) — сразу в библиотеку
-                    driver.apply(play, chart, t);
+                    driver.apply(play, chart, t + REPLAY_SOUND_LEAD);
+                    let mode = crate::hitsound::Mode::from_u8(self.hitsound_mode);
+                    let volume = self.hitsound_volume.clamp(0.0, 1.0);
+                    drain_hit_notes(g, chart, play, t, mode, volume, tonal, self.hitsound_attack, hs_offset);
                     if t > driver.end() + REPLAY_TAIL {
                         replay_done = true;
                     }
@@ -3149,13 +3701,13 @@ impl App {
                     }
                     self.gaomon_was_pressed = prev[0];
                     self.parblo_was_pressed = prev[1];
-                    if held {
-                        let offset = if left_aim.tablet_offset {
+                    let lt = t
+                        + if left_aim.tablet_offset {
                             input_tablet
                         } else {
                             input_mouse
-                        };
-                        let lt = t + offset / 1000.0;
+                        } / 1000.0;
+                    if held || (self.slide_latch && play.slide_latch_active(lt)) {
                         let hit = play.slide(chart, lt, left_aim.x, self.speed);
                         if hit {
                             if let Some(r) = &mut self.replay {
@@ -3168,7 +3720,9 @@ impl App {
                             }
                         }
                     }
-                    if tablet_press && !rmb_pen {
+                    if (tablet_press || (self.slide_latch && play.slide_latch_active(tt)))
+                        && !rmb_pen
+                    {
                         if let Some(px) = tablet_x {
                             let hit = play.slide(chart, tt, px, self.speed);
                             if hit {
@@ -3180,13 +3734,15 @@ impl App {
                     }
                     // RMB: удержание правой кнопки ведёт правый курсор
                     // (X/устройство по текущим позициям мыши и пера)
-                    if rmb_pen && right_held {
-                        let offset = if right_aim.tablet_offset {
+                    let rt = t
+                        + if right_aim.tablet_offset {
                             input_tablet
                         } else {
                             input_mouse
-                        };
-                        let rt = t + offset / 1000.0;
+                        } / 1000.0;
+                    if rmb_pen
+                        && (right_held || (self.slide_latch && play.slide_latch_active(rt)))
+                    {
                         let hit = play.slide(chart, rt, right_aim.x, self.speed);
                         if hit {
                             if let Some(r) = &mut self.replay {
@@ -3199,6 +3755,9 @@ impl App {
                             }
                         }
                     }
+                    let mode = crate::hitsound::Mode::from_u8(self.hitsound_mode);
+                    let volume = self.hitsound_volume.clamp(0.0, 1.0);
+                    drain_hit_notes(g, chart, play, t, mode, volume, tonal, self.hitsound_attack, hs_offset);
                     // два независимых трека: мышь и перо (перо — даже при
                     // hover, если планшет активен)
                     if let Some(r) = &mut self.replay {
@@ -4093,12 +4652,7 @@ pub fn shot_screen(
                 .filter(|&i| i < charts.len())
                 .or_else(|| charts.iter().position(|c| c.diff == d))
         })
-        .unwrap_or_else(|| {
-            app.songs
-                .get(sel)
-                .map(|s| s.charts.len().saturating_sub(1))
-                .unwrap_or(0)
-        });
+        .unwrap_or_else(|| app.songs[sel].charts.len().saturating_sub(1));
     let entry = Entry::new(sel, diff);
 
     let mut toast: Option<String> = None;
@@ -4123,7 +4677,7 @@ pub fn shot_screen(
             app.left_held = false;
         }
         "results" | "replay" => {
-            if let Some(c) = app.songs.get(sel).and_then(|s| s.charts.get(diff)) {
+            if let Some(c) = app.songs[sel].charts.get(diff) {
                 let chart = Chart::load(&c.path)?;
                 let mut play = Play::new(&chart);
                 let mut seed = 0x1234_5678u64;
@@ -4182,12 +4736,10 @@ pub fn shot_screen(
                 app.mode = Mode::Result { song: sel, diff, play };
             }
             if screen == "replay" {
-                if let Some(s) = app.songs.get(sel) {
-                    toast = Some(format!(
-                        "Replay saved: data/replays/{}_hard.dmr",
-                        s.id
-                    ));
-                }
+                toast = Some(format!(
+                    "Replay saved: data/replays/{}_hard.dmr",
+                    app.songs[sel].id
+                ));
             }
         }
         "settings" => {
@@ -4278,8 +4830,7 @@ pub fn shot_screen(
         _ => {
             app.mode = Mode::Library {
                 scroll: 0.0,
-                // без чартов выбирать нечего — библиотека рисуется пустой
-                selected: if app.songs.is_empty() { None } else { Some(entry) },
+                selected: Some(entry),
             };
             if screen == "library-menu" {
                 app.open_dropdown = Some(0);
@@ -4614,7 +5165,7 @@ mod tests {
     #[test]
     fn leaderboard_is_keyboard_only_and_not_a_trap() {
         use super::{leaderboard_action, LeaderboardKey};
-        use winit::keyboard::{Key, NamedKey};
+        use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
         use NamedKey as N;
         let key = |k: NamedKey| Key::Named(k);
 
@@ -5029,4 +5580,32 @@ mod scrollbar_tests {
         let expected = max * (200.0 / (TRACK[3] - THUMB_H));
         assert!((s - expected).abs() < 1.0, "{s} vs {expected}");
     }
+    #[test]
+    fn replay_file_name_infers_song_and_diff() {
+        use super::replay_song_diff;
+        use crate::library::{ChartRef, Song};
+        let song = |id: &str, diff: &str| Song {
+            id: id.into(),
+            title: id.into(),
+            composer: String::new(),
+            album: String::new(),
+            levels: vec![],
+            charts: vec![ChartRef { diff: diff.into(), path: "x".into() }],
+            cover: None,
+            audio: None,
+            preview: None,
+            duration: 0.0,
+        };
+        let songs = vec![song("mn05wickedfate", "hard"), song("ai_5_7", "hard")];
+        assert_eq!(
+            replay_song_diff(&songs, "mn05wickedfate_hard_1797098387"),
+            Some((0, 0))
+        );
+        assert_eq!(
+            replay_song_diff(&songs, "ai_5_7_hard_1797098387"),
+            Some((1, 0))
+        );
+        assert_eq!(replay_song_diff(&songs, "unknown_hard_1"), None);
+    }
+
 }

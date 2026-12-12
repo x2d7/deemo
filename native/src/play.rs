@@ -130,6 +130,14 @@ pub struct Play {
     /// Авто-Miss по рукам (индекс — [`hand_of_pos`]): в момент пропуска у ноты
     /// нет устройства, поэтому рука берётся из знака её `pos`.
     pub auto_miss: [u32; 2],
+    /// Индексы нот, сбитых с Perfect/Good с прошлого вызова [`Play::take_hit_notes`].
+    /// Нужен для хитсаундов; Miss и auto-Miss сюда не попадают.
+    pub hit_notes: Vec<usize>,
+    /// Время конца slide-цепочки для каждой ноты (для latch).
+    slide_chain_end: Vec<f32>,
+    /// Держим slide-руку активной до конца цепочки, даже если окно/композитор
+    /// потеряло mouse-up/mouse-down на несколько кадров.
+    slide_latch_until: f32,
     /// скоринг Deemo (из 1_000_000): noteScore + comboScore
     note_score: f64,
     combo_score: f64,
@@ -169,6 +177,25 @@ impl Play {
             errors: Vec::new(),
             tap_errors: Vec::new(),
             auto_miss: [0; 2],
+            hit_notes: Vec::new(),
+            slide_chain_end: {
+                let mut ends = vec![0.0f32; chart.notes.len()];
+                for link in &chart.links {
+                    let end = link
+                        .notes
+                        .iter()
+                        .filter_map(|&i| chart.notes.get(i))
+                        .map(|n| n.time)
+                        .fold(f32::MIN, f32::max);
+                    for &i in &link.notes {
+                        if let Some(e) = ends.get_mut(i) {
+                            *e = end;
+                        }
+                    }
+                }
+                ends
+            },
+            slide_latch_until: -1.0,
             note_score: 0.0,
             combo_score: 0.0,
             combo_stack: 0,
@@ -205,6 +232,7 @@ impl Play {
                 self.combo_stack = (self.combo_stack as f64 * 0.7).round() as i32;
             }
             _ => {
+                self.hit_notes.push(i);
                 self.errors.push(t - note_time);
                 self.combo += 1;
                 self.max_combo = self.max_combo.max(self.combo);
@@ -217,6 +245,11 @@ impl Play {
             }
         }
         self.score = (self.note_score + self.combo_score).round() as u64;
+    }
+
+    /// Забрать индексы нот, сбитых с прошлого кадра (для хитсаундов).
+    pub fn take_hit_notes(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.hit_notes)
     }
 
     /// Применить ноту из реплея без ввода: `hit_time` — записанное время
@@ -256,32 +289,56 @@ impl Play {
         }
     }
 
-    /// Тап в мировой точке x. Нота реагирует в пределах click-окна (300 мс),
-    /// судится по таймингу: Perfect ≤50мс, Good ≤120мс, иначе Miss.
+    /// Тап в мировой точке x. Нота ищется в пределах click-окна (300 мс) и
+    /// X-допуска, но тап вне Good (120 мс) не расходует ноту: иначе лишний
+    /// ранний/поздний тап другой рукой крадёт следующую ноту, которую игрок
+    /// через несколько миллисекунд бьёт правильно. Такая нота остаётся
+    /// нерассужденной и уходит в auto-Miss на +CLICK_WINDOW, если её так и не
+    /// сбили.
     pub fn tap(&mut self, chart: &Chart, t: f32, x: f32) -> Option<Judge> {
-        let mut best: Option<(usize, f32)> = None;
+        let mut best: Option<(usize, f32, f32)> = None;
         for (i, n) in chart.notes.iter().enumerate() {
-            if self.states[i].judged {
+            if self.states[i].judged || n.kind == NoteKind::Slide {
+                // Slides are held notes: they are judged by `slide()` only at
+                // or after their note time. A press up to 120 ms early must not
+                // consume the node as Good.
                 continue;
             }
             let dt = (n.time - t).abs();
             if dt > self.click {
                 continue;
             }
-            if (note_x(n.pos) - x).abs() > self.x_tol {
+            let xd = (note_x(n.pos) - x).abs();
+            if xd > self.x_tol {
                 continue;
             }
-            if best.map(|(_, b)| dt < b).unwrap_or(true) {
-                best = Some((i, dt));
+            // Chords share one timestamp. Picking the first note in chart order
+            // let a mouse tap steal the other hand's note even when the cursor
+            // was on its own note. Time still dominates, but within 20 ms use
+            // the closest X.
+            let better = match best {
+                None => true,
+                Some((_, bdt, bxd)) => {
+                    dt + 0.020 < bdt || ((dt - bdt).abs() <= 0.020 && xd < bxd)
+                }
+            };
+            if better {
+                best = Some((i, dt, xd));
             }
         }
-        let (i, dt) = best?;
+        let (i, dt, _) = best?;
+        // A tap outside the Good window must not consume the note: an extra
+        // early/late tap from the other hand could otherwise steal a note that
+        // is about to be hit correctly (the Chocolate Missile chord cascade).
+        // Leave the note unjudged; update() will auto-miss it at +CLICK_WINDOW
+        // if no correct tap arrives.
+        if dt > self.good {
+            return None;
+        }
         let r = if dt <= self.perfect {
             Judge::Perfect
-        } else if dt <= self.good {
-            Judge::Good
         } else {
-            Judge::Miss
+            Judge::Good
         };
         let nx = note_x(chart.notes[i].pos);
         self.apply(i, r, t, nx, chart.notes[i].time);
@@ -296,40 +353,50 @@ impl Play {
     /// Слайдинг как в оригинале (SlideNote.move): нота сбивается, когда касание
     /// в пределах 0.75 по X И по Z от её ТЕКУЩЕЙ позиции (касание на линии, z=0).
     /// Пространственное окно по Z зависит от скорости падения. Затем judge по таймингу.
-    pub fn slide(&mut self, chart: &Chart, t: f32, x: f32, fall_speed: f32) -> bool {
+    pub fn slide(&mut self, chart: &Chart, t: f32, x: f32, _fall_speed: f32) -> bool {
         let mut hit = false;
-        let zm = crate::stage::z_multiplier(fall_speed);
         for (i, n) in chart.notes.iter().enumerate() {
             if self.states[i].judged || n.kind != NoteKind::Slide {
                 continue;
             }
-            let dt = n.time - t;
-            let note_z = fall_speed * n.speed * zm * dt;
-            // Z-окно (когда слайд сбивается) — аутентичное 0.75, НЕ расширяем:
-            // иначе слайд срабатывает рано и не даёт Perfect. Расширяем только X.
-            if note_z.abs() > X_TOLERANCE {
+            let dt = t - n.time;
+            // Judge only when the node has reached the line. The old Z window
+            // (0.75 world = 9-13 ms at 6.5-7.5 speed) was shorter than a 60 Hz
+            // frame and could skip a held slide entirely; widening that window
+            // made slides fire at the first Good frame, up to 120 ms early.
+            // Time is the right axis: a frame after the note is still Perfect.
+            if dt < 0.0 || dt > self.good {
                 continue;
             }
-            if (note_x(n.pos) - x).abs() > self.x_tol {
+            // Slides are a path, not a single tap point: the cursor leads/lags
+            // the node while following. Use a 25% wider X radius here only;
+            // taps keep the strict setting.
+            let x_tol = (self.x_tol * 1.25).max(1.2);
+            if (note_x(n.pos) - x).abs() > x_tol {
                 continue;
             }
-            let adt = dt.abs();
-            let r = if adt <= self.perfect {
+            let r = if dt <= self.perfect {
                 Judge::Perfect
-            } else if adt <= self.good {
-                Judge::Good
             } else {
-                Judge::Miss
+                Judge::Good
             };
             let nx = note_x(n.pos);
             self.apply(i, r, t, nx, n.time);
-            if r != Judge::Miss {
-                // позиция указателя (та же для всех нот, сбитых одним слайдом)
-                self.states[i].pointer_x = x;
-            }
+            self.states[i].pointer_x = x;
+            // Once a chain is being followed, keep it live until its last
+            // node. A lost/spurious mouse-up mid-chain must not turn the rest
+            // of a held slide into misses.
+            self.slide_latch_until = self
+                .slide_latch_until
+                .max(self.slide_chain_end.get(i).copied().unwrap_or(n.time));
             hit = true;
         }
         hit
+    }
+
+    /// Идёт ли сейчас slide-цепочка, которую держали, но окно потеряло hold.
+    pub fn slide_latch_active(&self, t: f32) -> bool {
+        t <= self.slide_latch_until + 0.10
     }
 
     /// Завершена ли песня (все ноты рассуждены + хвост).
@@ -459,6 +526,121 @@ mod tests {
     }
 
     #[test]
+    fn outside_good_tap_does_not_steal_the_note() {
+        let c = chart_with(&[2.0]);
+        let mut p = Play::new(&c);
+        // 150 ms early: inside CLICK but outside Good. Old code applied Miss
+        // and consumed the note; now it must be ignored.
+        assert!(p.tap(&c, 1.85, 0.0).is_none());
+        assert!(!p.states[0].judged);
+        assert_eq!(p.tap(&c, 2.0, 0.0), Some(Judge::Perfect));
+        assert_eq!(p.counts, [1, 0, 0]);
+    }
+
+    #[test]
+    fn early_center_tap_cannot_steal_a_chord_note() {
+        let mut c = chart_with(&[1.0, 1.0]);
+        c.notes[0].pos = -0.5;
+        c.notes[1].pos = 0.5;
+        let mut p = Play::new(&c);
+        // A stray 150 ms-early tap in the middle is within CLICK and X, but
+        // outside Good. It must not consume either chord note.
+        assert!(p.tap(&c, 0.85, 0.0).is_none());
+        assert!(!p.states[0].judged && !p.states[1].judged);
+        assert_eq!(p.tap(&c, 1.0, crate::stage::note_x(-0.5)), Some(Judge::Perfect));
+        assert_eq!(p.tap(&c, 1.0, crate::stage::note_x(0.5)), Some(Judge::Perfect));
+        assert_eq!(p.counts, [2, 0, 0]);
+    }
+
+    #[test]
+    fn hit_notes_are_queued_for_hitsounds_only() {
+        let c = chart_with(&[1.0, 2.0]);
+        let mut p = Play::new(&c);
+        assert_eq!(p.tap(&c, 1.0, 0.0), Some(Judge::Perfect));
+        assert_eq!(p.take_hit_notes(), vec![0]);
+        assert!(p.take_hit_notes().is_empty());
+        assert!(p.tap(&c, 1.85, 0.0).is_none());
+        assert!(p.take_hit_notes().is_empty());
+        assert_eq!(p.tap(&c, 2.0, 0.0), Some(Judge::Perfect));
+        assert_eq!(p.take_hit_notes(), vec![1]);
+    }
+
+    #[test]
+    fn two_devices_hit_both_chord_notes_without_stealing() {
+        let mut c = chart_with(&[1.0, 1.0]);
+        c.notes[0].pos = -0.5;
+        c.notes[1].pos = 0.5;
+        let mut p = Play::new(&c);
+        assert_eq!(p.tap(&c, 1.0, note_x(-0.5)), Some(Judge::Perfect));
+        assert_eq!(p.tap(&c, 1.0, note_x(0.5)), Some(Judge::Perfect));
+        assert!(p.states[0].judged && p.states[1].judged);
+        assert_eq!(p.counts[0], 2);
+    }
+
+    #[test]
+    fn held_slide_does_not_block_a_tap_on_a_normal_note() {
+        let mut c = chart_with(&[1.0, 1.0]);
+        c.notes[0].pos = -1.0;
+        c.notes[1].pos = 1.0;
+        c.notes[1].kind = NoteKind::Slide;
+        let mut p = Play::new(&c);
+        assert!(p.slide(&c, 1.0, note_x(1.0), 7.5));
+        assert_eq!(p.tap(&c, 1.0, note_x(-1.0)), Some(Judge::Perfect));
+        assert!(p.states[0].judged && p.states[1].judged);
+    }
+
+    #[test]
+    fn deerstalker_end_two_hand_pattern_is_covered() {
+        let Ok(chart) = Chart::load("../data/charts/mn2deerstalker/hard.json") else {
+            // Release packages do not ship the chart catalog; the simulation is
+            // still run in the dev tree where the chart exists.
+            return;
+        };
+        let mut p = Play::new(&chart);
+        p.set_x_tolerance(1.6);
+        let start = 138.4f32;
+        let end = 140.8f32;
+        let held_x = note_x(-0.25);
+        // One hand holds at ~-0.25; the other taps every normal in the section.
+        for n in &chart.notes {
+            if n.kind == NoteKind::Normal && (start..=end).contains(&n.time) {
+                assert!(
+                    p.tap(&chart, n.time, note_x(n.pos)).is_some(),
+                    "tap at {:.3} pos {:+.2}",
+                    n.time,
+                    n.pos
+                );
+            }
+        }
+        let mut t = start;
+        while t <= end {
+            p.slide(&chart, t, held_x, 7.5);
+            t += 1.0 / 60.0;
+        }
+        let missing: Vec<_> = chart
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| (start..=end).contains(&n.time))
+            .filter(|(i, _)| !p.states[*i].judged)
+            .map(|(_, n)| (n.time, n.pos, n.kind))
+            .collect();
+        assert!(missing.is_empty(), "unjudged: {missing:?}");
+    }
+
+    #[test]
+    fn chord_tap_prefers_the_note_under_the_cursor() {
+        let mut c = chart_with(&[1.0, 1.0]);
+        c.notes[0].pos = -0.4;
+        c.notes[1].pos = 0.4;
+        let mut p = Play::new(&c);
+        let x = note_x(0.4);
+        assert_eq!(p.tap(&c, 1.0, x), Some(Judge::Perfect));
+        assert!(!p.states[0].judged, "the other chord note must stay open");
+        assert!(p.states[1].judged, "the note under the cursor is hit");
+    }
+
+    #[test]
     fn x_tolerance() {
         let c = chart_with(&[1.0]);
         let mut p = Play::new(&c);
@@ -489,25 +671,84 @@ mod tests {
     }
 
     #[test]
-    fn slide_waits_for_perfect() {
+    fn slide_waits_for_the_note_not_the_good_edge() {
         let mut c = chart_with(&[1.0]);
         c.notes[0].kind = NoteKind::Slide;
+        // 100 ms early: a held cursor on the path must NOT consume it as Good
         let mut p = Play::new(&c);
-        // рано (dt=0.1, z далеко) — уже-зажатый слайд не бьёт
         assert!(!p.slide(&c, 0.9, 0.0, 6.5));
         assert!(!p.states[0].judged);
-        // на линии (dt=0, z=0) — бьёт Perfect
+
+        // on the line: Perfect
+        let mut p = Play::new(&c);
         assert!(p.slide(&c, 1.0, 0.0, 6.5));
+        assert_eq!(p.states[0].result, Judge::Perfect);
         assert_eq!(p.counts[0], 1);
+
+        // late by 100 ms: Good, not a miss
+        let mut p = Play::new(&c);
+        assert!(p.slide(&c, 1.1, 0.0, 6.5));
+        assert_eq!(p.states[0].result, Judge::Good);
+
+        // later than Good: still not consumed
+        let mut p = Play::new(&c);
+        assert!(!p.slide(&c, 1.13, 0.0, 6.5));
+        assert!(!p.states[0].judged);
+    }
+
+    /// A held slide is sampled once per frame. At speed 9.5 the old 0.75 Z
+    /// window was ~5 ms, so a note at 1.008 s fell between 60 Hz frames
+    /// (1.000 / 1.016) and auto-missed. The frame before the note must wait;
+    /// the frame after it must hit Perfect.
+    #[test]
+    fn held_slide_survives_60hz_frame_quantization() {
+        let mut c = chart_with(&[1.008]);
+        c.notes[0].kind = NoteKind::Slide;
+        let mut p = Play::new(&c);
+        assert!(!p.slide(&c, 1.0, 0.0, 9.5), "must not fire 8 ms early");
+        assert!(!p.states[0].judged);
+        assert!(p.slide(&c, 1.016, 0.0, 9.5), "next frame must hit");
+        assert_eq!(p.states[0].result, Judge::Perfect);
     }
 
     #[test]
-    fn press_on_slide_judges_by_timing() {
+    fn slide_latch_survives_a_lost_hold_until_the_chain_end() {
+        let mut c = chart_with(&[1.0, 1.1, 1.2]);
+        for n in &mut c.notes {
+            n.kind = NoteKind::Slide;
+        }
+        c.links = vec![crate::chart::Link { notes: vec![0, 1, 2] }];
+        let mut p = Play::new(&c);
+        assert!(p.slide(&c, 1.0, 0.0, 6.5));
+        assert!(p.slide_latch_active(1.19), "mid-chain must stay latched");
+        assert!(p.slide_latch_active(1.29), "chain end + 100 ms tail");
+        assert!(!p.slide_latch_active(1.31), "latch expires");
+        // The app calls slide() with the latch even when the window lost the
+        // mouse-up; nodes still have to pass the normal time/X checks.
+        assert!(p.slide(&c, 1.1, 0.0, 6.5));
+        assert!(p.slide(&c, 1.2, 0.0, 6.5));
+        assert_eq!(p.counts[0], 3);
+    }
+
+    #[test]
+    fn slide_hits_are_queued_for_hitsounds() {
         let mut c = chart_with(&[1.0]);
         c.notes[0].kind = NoteKind::Slide;
         let mut p = Play::new(&c);
-        // нажатие когда нота в окне, но не perfect → Good
-        assert_eq!(p.tap(&c, 0.9, 0.0), Some(Judge::Good));
+        assert!(p.slide(&c, 1.0, 0.0, 6.5));
+        assert_eq!(p.take_hit_notes(), vec![0]);
+    }
+
+    #[test]
+    fn early_press_does_not_consume_a_slide() {
+        let mut c = chart_with(&[1.0]);
+        c.notes[0].kind = NoteKind::Slide;
+        let mut p = Play::new(&c);
+        // A press 100 ms early is not a slide hit; holding will judge it on time.
+        assert_eq!(p.tap(&c, 0.9, 0.0), None);
+        assert!(!p.states[0].judged);
+        assert!(p.slide(&c, 1.0, 0.0, 6.5));
+        assert_eq!(p.states[0].result, Judge::Perfect);
     }
 
     #[test]

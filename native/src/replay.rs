@@ -24,6 +24,9 @@ pub const DMR1_MAGIC: [u8; 4] = *b"DMR1";
 pub const DMR2_MAGIC: [u8; 4] = *b"DMR2";
 /// Магия DMR3: два независимых трека — правая рука (мышь) и левая (перо).
 pub const DMR3_MAGIC: [u8; 4] = *b"DMR3";
+/// DMR4 = DMR3 note table + one hold-flags byte per note. Local saves only;
+/// score uploads stay DMR3 because the server validates that magic.
+pub const DMR4_MAGIC: [u8; 4] = *b"DMR4";
 /// Дельта/позиция «ноты не было» (промах, нет указателя).
 pub const DMR1_MISS: i8 = -128;
 /// Предел обычной дельты/координаты.
@@ -53,6 +56,8 @@ pub enum ReplayFormat {
     Dmr1,
     Dmr2,
     Dmr3,
+    /// Local-only: per-note mouse/pen hold flags for diagnostics.
+    Dmr4,
 }
 
 /// Какой руке принадлежит луч. Левая — перо/планшет, правая — мышь.
@@ -105,6 +110,10 @@ pub struct ReplayBlob {
     pub left: Vec<TrackPoint>,
     /// Правая рука — мышь.
     pub right: Vec<TrackPoint>,
+    /// DMR4 only: bit0 mouse held, bit1 pen pressed at the note's judged time.
+    pub input_flags: Vec<u8>,
+    /// DMR4 optional: (time, state) changes, bit0 mouse, bit1 pen.
+    pub input_track: Vec<(f32, u8)>,
 }
 
 impl ReplayBlob {
@@ -144,6 +153,26 @@ impl ReplayBlob {
         out
     }
 
+    /// Local replay with per-note hold flags (DMR4). Uploads still use
+    /// [`ReplayBlob::encode`] (DMR3), because the server checks that magic.
+    pub fn encode_local(&self) -> Vec<u8> {
+        let count = self.notes.len().min(u16::MAX as usize);
+        let mut out = Vec::with_capacity(
+            6 + count * 3 + 12 + (self.left.len() + self.right.len()) * 3,
+        );
+        out.extend_from_slice(&DMR4_MAGIC);
+        out.extend_from_slice(&(count as u16).to_le_bytes());
+        for (i, shot) in self.notes.iter().take(count).enumerate() {
+            out.push(shot.delta as u8);
+            out.push(shot.x as u8);
+            out.push(self.input_flags.get(i).copied().unwrap_or(0));
+        }
+        encode_track(&mut out, &self.right);
+        encode_track(&mut out, &self.left);
+        encode_state_track(&mut out, &self.input_track);
+        out
+    }
+
     /// Имя сохранено для старых вызовов; формат на проводе теперь DMR3.
     pub fn encode_dmr2(&self) -> Vec<u8> {
         self.encode()
@@ -175,44 +204,65 @@ impl ReplayBlob {
                     .collect(),
                 left: Vec::new(),
                 right: Vec::new(),
+                input_flags: Vec::new(),
+                input_track: Vec::new(),
             });
         }
         let dmr2 = &bytes[0..4] == &DMR2_MAGIC;
-        if !dmr2 && &bytes[0..4] != &DMR3_MAGIC {
-            return Err("replay magic is not DMR1/DMR2/DMR3".into());
+        let dmr4 = &bytes[0..4] == &DMR4_MAGIC;
+        if !dmr2 && !dmr4 && &bytes[0..4] != &DMR3_MAGIC {
+            return Err("replay magic is not DMR1/DMR2/DMR3/DMR4".into());
         }
         let mut pos = 6usize;
+        let stride = if dmr4 { 3 } else { 2 };
         let note_bytes = count
-            .checked_mul(2)
+            .checked_mul(stride)
             .ok_or_else(|| "replay note table is too large".to_string())?;
         if bytes.len() < pos + note_bytes {
             return Err("replay is shorter than its note table".into());
         }
         let mut notes = Vec::with_capacity(count);
+        let mut input_flags = Vec::new();
         for _ in 0..count {
             notes.push(NoteShot {
                 delta: bytes[pos] as i8,
                 x: bytes[pos + 1] as i8,
             });
-            pos += 2;
+            if dmr4 {
+                input_flags.push(bytes[pos + 2]);
+            }
+            pos += stride;
         }
         let (left, right) = if dmr2 {
             // старый DMR2: единственный трек исторически мышиный → правый
             (Vec::new(), decode_track(bytes, &mut pos)?)
         } else {
-            // контракт DMR3: сначала правая рука, затем левая
+            // контракт DMR3/DMR4: сначала правая рука, затем левая
             let right = decode_track(bytes, &mut pos)?;
             let left = decode_track(bytes, &mut pos)?;
             (left, right)
+        };
+        let input_track = if dmr4 && pos < bytes.len() {
+            decode_state_track(bytes, &mut pos)?
+        } else {
+            Vec::new()
         };
         if pos != bytes.len() {
             return Err("trailing bytes after the replay".into());
         }
         Ok(ReplayBlob {
-            format: if dmr2 { ReplayFormat::Dmr2 } else { ReplayFormat::Dmr3 },
+            format: if dmr2 {
+                ReplayFormat::Dmr2
+            } else if dmr4 {
+                ReplayFormat::Dmr4
+            } else {
+                ReplayFormat::Dmr3
+            },
             notes,
             left,
             right,
+            input_flags,
+            input_track,
         })
     }
 }
@@ -315,6 +365,64 @@ fn decode_track(bytes: &[u8], pos: &mut usize) -> Result<Vec<TrackPoint>, String
     Ok(track)
 }
 
+/// DMR4 input-state track: `u16 count, u32 first_ms, samples[dt, flags]`.
+fn encode_state_track(out: &mut Vec<u8>, track: &[(f32, u8)]) {
+    let points = track.len().min(u16::MAX as usize);
+    out.extend_from_slice(&(points as u16).to_le_bytes());
+    let first = if points == 0 {
+        0
+    } else {
+        (track[0].0.max(0.0) * 1000.0).round().min(MAX_TRACK_MS as f32) as u32
+    };
+    out.extend_from_slice(&first.to_le_bytes());
+    let mut prev = first as i64;
+    for (i, &(t, state)) in track.iter().take(points).enumerate() {
+        let ms = (t.max(0.0) * 1000.0).round().max(0.0).min(MAX_TRACK_MS as f32) as i64;
+        let ms = ms.max(prev);
+        let dt = if i == 0 { 0 } else { (ms - prev).min(u16::MAX as i64) as u32 };
+        if dt >= TRACK_DT_ESCAPE as u32 {
+            out.push(TRACK_DT_ESCAPE);
+            out.extend_from_slice(&(dt as u16).to_le_bytes());
+        } else {
+            out.push(dt as u8);
+        }
+        out.push(state);
+        prev = ms;
+    }
+}
+
+fn decode_state_track(bytes: &[u8], pos: &mut usize) -> Result<Vec<(f32, u8)>, String> {
+    if bytes.len() < *pos + 6 {
+        return Err("input-state track header is truncated".into());
+    }
+    let count = u16::from_le_bytes(bytes[*pos..*pos + 2].try_into().unwrap()) as usize;
+    *pos += 2;
+    let first = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap());
+    *pos += 4;
+    let mut t = first;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let dt_byte = *bytes.get(*pos).ok_or("input-state track is truncated")? as u32;
+        *pos += 1;
+        let dt = if dt_byte == TRACK_DT_ESCAPE as u32 {
+            let raw: [u8; 2] = bytes
+                .get(*pos..*pos + 2)
+                .ok_or("input-state dt is truncated")?
+                .try_into()
+                .unwrap();
+            *pos += 2;
+            u16::from_le_bytes(raw) as u32
+        } else {
+            dt_byte
+        };
+        t = t.checked_add(dt).ok_or("input-state time overflows")?;
+        let state = *bytes.get(*pos).ok_or("input-state flags are truncated")?;
+        *pos += 1;
+        out.push((t as f32 / 1000.0, state));
+    }
+    Ok(out)
+}
+
 /// Квантование chart pos (-2..2) в i8. -128 не используется: это мисс.
 fn pos_to_q(pos: f32) -> i8 {
     if !pos.is_finite() {
@@ -367,6 +475,8 @@ pub fn dmr3_from_play(
         .collect();
     Some(ReplayBlob {
         format: ReplayFormat::Dmr3,
+            input_flags: Vec::new(),
+            input_track: Vec::new(),
         notes,
         left: left.iter().take(TRACK_MAX_SAMPLES).copied().collect(),
         right: right.iter().take(TRACK_MAX_SAMPLES).copied().collect(),
@@ -965,6 +1075,71 @@ impl Replay {
     /// Сохранить компактный DMR3 в data/replays/<song>_<diff>_<ts>.dmr.
     /// Сырой JSON (десятки мегабайт на плей) остаётся только для отладки:
     /// `DEEMO_REPLAY_RAW=1`.
+    /// Full DMR4 input timeline: every mouse down/up and pen press change.
+    fn button_track(&self) -> Vec<(f32, u8)> {
+        let mut evs: Vec<(f32, u8, bool)> = Vec::new();
+        for e in &self.events {
+            if e.src == SRC_MOUSE && matches!(e.ev, EV_DOWN | EV_UP) {
+                evs.push((e.t, 0, e.ev == EV_DOWN));
+            } else if e.src != SRC_MOUSE && e.ev == EV_REPORT {
+                evs.push((e.t, 1, e.press && !e.hover));
+            }
+        }
+        evs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let (mut mouse, mut pen) = (false, false);
+        let mut last = 0u8;
+        let mut out = vec![(0.0, 0u8)];
+        for (t, bit, down) in evs {
+            if bit == 0 {
+                mouse = down;
+            } else {
+                pen = down;
+            }
+            let state = mouse as u8 | ((pen as u8) << 1);
+            if state != last {
+                out.push((t, state));
+                last = state;
+            }
+        }
+        out
+    }
+
+    /// DMR4 per-note hold snapshot: bit0 = mouse down, bit1 = pen pressed.
+    /// Sampled at the judged hit time, or at the note's own time for a miss —
+    /// exactly what we need to tell "button was released" from "game lost hold".
+    fn hold_flags(&self, play: &Play) -> Vec<u8> {
+        fn held_at(events: &[(f32, bool)], t: f32) -> bool {
+            let i = events.partition_point(|(et, _)| *et <= t);
+            i > 0 && events[i - 1].1
+        }
+        let mut mouse: Vec<(f32, bool)> = self
+            .events
+            .iter()
+            .filter(|e| e.src == SRC_MOUSE && matches!(e.ev, EV_DOWN | EV_UP))
+            .map(|e| (e.t, e.ev == EV_DOWN))
+            .collect();
+        let mut pen: Vec<(f32, bool)> = self
+            .events
+            .iter()
+            .filter(|e| e.src != SRC_MOUSE && e.ev == EV_REPORT)
+            .map(|e| (e.t, e.press && !e.hover))
+            .collect();
+        mouse.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        pen.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        self.chart_notes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let st = play.states.get(i);
+                let t = match st {
+                    Some(s) if s.judged && s.result != Judge::Miss => s.hit_time,
+                    _ => n.time,
+                };
+                (held_at(&mouse, t) as u8) | ((held_at(&pen, t) as u8) << 1)
+            })
+            .collect()
+    }
+
     pub fn save(&self, play: &Play) -> anyhow::Result<std::path::PathBuf> {
         if std::env::var_os("DEEMO_REPLAY_RAW").is_some() {
             return self.save_raw(play);
@@ -975,9 +1150,11 @@ impl Replay {
             notes: self.chart_notes.clone(),
             links: Vec::new(),
         };
-        let blob = dmr3_from_play(&chart, play, &self.mouse_track, &self.pen_track)
+        let mut blob = dmr3_from_play(&chart, play, &self.mouse_track, &self.pen_track)
             .ok_or_else(|| anyhow::anyhow!("chart and play note counts differ"))?;
-        std::fs::write(&path, blob.encode())?;
+        blob.input_flags = self.hold_flags(play);
+        blob.input_track = self.button_track();
+        std::fs::write(&path, blob.encode_local())?;
         Ok(path)
     }
 
@@ -1104,6 +1281,8 @@ mod tests {
     fn dmr3_wire_layout_is_exact() {
         let blob = ReplayBlob {
             format: ReplayFormat::Dmr3,
+            input_flags: Vec::new(),
+            input_track: Vec::new(),
             notes: vec![
                 NoteShot { delta: 5, x: 10 },
                 NoteShot { delta: DMR1_MISS, x: DMR1_MISS },
@@ -1217,6 +1396,8 @@ mod tests {
     fn dmr3_rejects_bad_lengths_and_oversized_tracks() {
         let good = ReplayBlob {
             format: ReplayFormat::Dmr3,
+            input_flags: Vec::new(),
+            input_track: Vec::new(),
             notes: vec![NoteShot { delta: 5, x: 10 }],
             right: vec![
                 TrackPoint { t: 1.0, x: 0.0 },
@@ -1249,6 +1430,8 @@ mod tests {
             .collect();
         let blob = ReplayBlob {
             format: ReplayFormat::Dmr3,
+            input_flags: Vec::new(),
+            input_track: Vec::new(),
             notes: vec![],
             right: long.clone(),
             left: long,
@@ -1286,6 +1469,8 @@ mod tests {
         let x_hit = 1.5;
         let blob = ReplayBlob {
             format: ReplayFormat::Dmr3,
+            input_flags: Vec::new(),
+            input_track: Vec::new(),
             notes: vec![
                 NoteShot { delta: 0, x: pos_to_q(x_hit) },
                 NoteShot { delta: DMR1_MISS, x: DMR1_MISS },
@@ -1331,6 +1516,8 @@ mod tests {
         let chart = chart_with(&[1.0, 1.5]);
         let blob = ReplayBlob {
             format: ReplayFormat::Dmr3,
+            input_flags: Vec::new(),
+            input_track: Vec::new(),
             notes: vec![
                 NoteShot { delta: 0, x: pos_to_q(0.0) },
                 NoteShot { delta: 0, x: pos_to_q(2.0) },
@@ -1386,6 +1573,8 @@ mod tests {
         let chart = Chart::empty();
         let blob = ReplayBlob {
             format: ReplayFormat::Dmr3,
+            input_flags: Vec::new(),
+            input_track: Vec::new(),
             notes: vec![],
             left: vec![
                 TrackPoint { t: 0.5, x: 0.0 },
@@ -1457,6 +1646,8 @@ mod tests {
         let chart = chart_with(&[1.0, 1.05, 2.0]);
         let blob = ReplayBlob {
             format: ReplayFormat::Dmr3,
+            input_flags: Vec::new(),
+            input_track: Vec::new(),
             notes: vec![
                 NoteShot { delta: 127, x: 0 },
                 NoteShot { delta: -100, x: 0 },
@@ -1498,6 +1689,8 @@ mod tests {
         let chart = chart_with(&[1.0, 2.0]);
         let blob = ReplayBlob {
             format: ReplayFormat::Dmr3,
+            input_flags: Vec::new(),
+            input_track: Vec::new(),
             notes: vec![NoteShot { delta: 0, x: 0 }],
             left: vec![],
             right: vec![],
@@ -1508,6 +1701,8 @@ mod tests {
         let empty = chart_with(&[]);
         let empty_blob = ReplayBlob {
             format: ReplayFormat::Dmr3,
+            input_flags: Vec::new(),
+            input_track: Vec::new(),
             notes: vec![],
             left: vec![],
             right: vec![],
@@ -1568,7 +1763,46 @@ mod tests {
     }
 
     #[test]
-    fn save_writes_compact_dmr3_not_raw_json() {
+    fn hold_flags_sample_the_mouse_state_at_the_note_time() {
+        let chart = chart_with(&[1.0, 2.0]);
+        let play = Play::new(&chart);
+        let mut r = Replay::new("testsong", "hard", "Test", &chart, 6.0, 0.0, 1.0, 0.75);
+        r.mouse_button(0.5, true, 0.0);
+        r.mouse_button(1.5, false, 0.0);
+        assert_eq!(r.hold_flags(&play), vec![1, 0]);
+    }
+
+    #[test]
+    fn dmr4_roundtrip_keeps_the_hold_flags_and_dmr3_upload_does_not() {
+        let mut blob = ReplayBlob {
+            format: ReplayFormat::Dmr3,
+            notes: vec![
+                NoteShot { delta: 0, x: 0 },
+                NoteShot { delta: DMR1_MISS, x: DMR1_MISS },
+            ],
+            left: vec![],
+            right: vec![TrackPoint { t: 0.0, x: 0.0 }],
+            input_flags: vec![1, 2],
+            input_track: vec![(0.0, 1), (1.0, 0)],
+        };
+        let local = blob.encode_local();
+        assert_eq!(&local[0..4], &DMR4_MAGIC);
+        let back = ReplayBlob::decode(&local).unwrap();
+        assert_eq!(back.format, ReplayFormat::Dmr4);
+        assert_eq!(back.input_flags, vec![1, 2]);
+        assert_eq!(back.input_track, vec![(0.0, 1), (1.0, 0)]);
+        assert_eq!(back.note_count(), 2);
+
+        let upload = blob.encode();
+        assert_eq!(&upload[0..4], &DMR3_MAGIC, "score upload stays DMR3");
+        let back = ReplayBlob::decode(&upload).unwrap();
+        assert_eq!(back.format, ReplayFormat::Dmr3);
+        assert!(back.input_flags.is_empty());
+        blob.input_flags.clear();
+    }
+
+    #[test]
+    fn save_writes_compact_dmr4_with_hold_flags() {
         let chart = chart_with(&[0.1, 0.2, 0.3]);
         let mut play = Play::new(&chart);
         for i in 0..chart.notes.len() {
@@ -1581,8 +1815,9 @@ mod tests {
         assert_eq!(path.extension().and_then(|e| e.to_str()), Some("dmr"));
         let bytes = std::fs::read(&path).unwrap();
         let blob = ReplayBlob::decode(&bytes).unwrap();
-        assert_eq!(blob.format, ReplayFormat::Dmr3);
+        assert_eq!(blob.format, ReplayFormat::Dmr4);
         assert_eq!(blob.note_count(), chart.notes.len());
+        assert_eq!(blob.input_flags.len(), chart.notes.len());
         assert!(bytes.len() < 512, "compact replay is {} bytes", bytes.len());
         let _ = std::fs::remove_file(&path);
     }

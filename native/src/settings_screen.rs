@@ -46,9 +46,14 @@ pub enum Row {
     TabletOffset,
     Zoom,
     Press,
+    Hitsounds,
+    HitVolume,
+    PianoTone,
+    Attack,
     Volume,
     AudioOffset,
     ScrollSpeed,
+    SlideLatch,
     Defaults,
     Revert,
     Done,
@@ -75,6 +80,9 @@ impl Row {
                 | Row::TabletOffset
                 | Row::Zoom
                 | Row::Press
+                | Row::HitVolume
+                | Row::PianoTone
+                | Row::Attack
                 | Row::Volume
                 | Row::AudioOffset
                 | Row::ScrollSpeed
@@ -85,7 +93,13 @@ impl Row {
     fn toggle(self) -> bool {
         matches!(
             self,
-            Row::Guides | Row::MouseAbs | Row::LineCursor | Row::RmbPen | Row::Fullscreen
+            Row::Guides
+                | Row::MouseAbs
+                | Row::LineCursor
+                | Row::RmbPen
+                | Row::Fullscreen
+                | Row::Hitsounds
+                | Row::SlideLatch
         )
     }
 
@@ -124,9 +138,14 @@ impl Row {
             Row::TabletOffset => "Tablet offset",
             Row::Zoom => "Tablet zoom",
             Row::Press => "Stylus threshold",
+            Row::Hitsounds => "Hitsounds",
+            Row::HitVolume => "Hitsound volume",
+            Row::PianoTone => "Piano tone",
+            Row::Attack => "Mechanical attack",
             Row::Volume => "Music volume",
             Row::AudioOffset => "Audio offset",
             Row::ScrollSpeed => "Menu scroll speed",
+            Row::SlideLatch => "Slide hold latch",
             Row::Defaults => "Restore defaults",
             Row::Revert => "Revert changes",
             Row::Done => "Done",
@@ -382,9 +401,15 @@ impl SettingsScreen {
             Row::TabletOffset,
             Row::Zoom,
             Row::Press,
+            Row::Hitsounds,
+            Row::HitVolume,
+            Row::PianoTone,
             Row::Volume,
             Row::AudioOffset,
+            Row::Fullscreen,
+            Row::Attack,
             Row::ScrollSpeed,
+            Row::SlideLatch,
             Row::Defaults,
             Row::Revert,
             Row::Done,
@@ -495,9 +520,11 @@ impl SettingsScreen {
             Row::MouseAbs,
             Row::LineCursor,
             Row::RmbPen,
+            Row::ScrollSpeed,
+            Row::SlideLatch,
         ];
         for (i, row) in col1.iter().enumerate() {
-            let y = gy + 52.0 * s + i as f32 * 42.0 * s;
+            let y = gy + 52.0 * s + i as f32 * 36.0 * s;
             self.place_value_row(*row, [x1, y, colw, 34.0 * s], s);
         }
         let col2 = [
@@ -505,23 +532,32 @@ impl SettingsScreen {
             Row::TabletOffset,
             Row::Zoom,
             Row::Press,
-            Row::Fullscreen,
+            Row::Hitsounds,
+            Row::HitVolume,
+            Row::PianoTone,
         ];
         for (i, row) in col2.iter().enumerate() {
-            let y = gy + 52.0 * s + i as f32 * 42.0 * s;
+            let y = gy + 52.0 * s + i as f32 * 36.0 * s;
             self.place_value_row(*row, [x2, y, colw, 34.0 * s], s);
         }
 
         // ---- AUDIO ----
         let ay = oy + oh + 16.0 * s;
-        let ah = 176.0 * s;
+        let ah = 192.0 * s;
         self.cards.push(([lx, ay, lw, ah], "AUDIO"));
-        for (i, row) in [Row::Volume, Row::AudioOffset, Row::ScrollSpeed]
-            .iter()
-            .enumerate()
+        // One full-width column: at 440 px a two-column split is too narrow
+        // for labels plus value plus arrows.
+        for (i, row) in [
+            Row::Volume,
+            Row::AudioOffset,
+            Row::Fullscreen,
+            Row::Attack,
+        ]
+        .iter()
+        .enumerate()
         {
-            let y = ay + 48.0 * s + i as f32 * 42.0 * s;
-            self.place_value_row(*row, [lx + 16.0 * s, y, lw - 32.0 * s, 34.0 * s], s);
+            let y = ay + 44.0 * s + i as f32 * 38.0 * s;
+            self.place_value_row(*row, [lx + 16.0 * s, y, lw - 32.0 * s, 32.0 * s], s);
         }
 
         // ---- HELP / DEFAULT-кнопка ----
@@ -595,6 +631,9 @@ impl SettingsScreen {
             Row::TabletOffset => s.tablet_offset_ms += 5.0 * d,
             Row::Zoom => s.tablet_zoom += 0.1 * d,
             Row::Press => s.tablet_press_threshold += dir,
+            Row::HitVolume => s.hitsound_volume += 0.05 * d,
+            Row::PianoTone => s.hitsound_tonal += 0.05 * d,
+            Row::Attack => s.hitsound_attack += 0.05 * d,
             Row::Volume => s.volume += 0.05 * d,
             Row::AudioOffset => s.audio_offset_ms += 5.0 * d,
             Row::ScrollSpeed => s.scroll_speed += 0.25 * d,
@@ -611,6 +650,10 @@ impl SettingsScreen {
             Row::LineCursor => self.draft.line_cursor = !self.draft.line_cursor,
             Row::RmbPen => self.draft.rmb_pen_press = !self.draft.rmb_pen_press,
             Row::Fullscreen => self.draft.fullscreen = !self.draft.fullscreen,
+            Row::Hitsounds => {
+                self.draft.hitsound_mode = if self.draft.hitsound_mode == 0 { 2 } else { 0 }
+            }
+            Row::SlideLatch => self.draft.slide_latch = !self.draft.slide_latch,
             _ => return,
         }
         self.dirty = true;
@@ -853,9 +896,20 @@ impl SettingsScreen {
             Row::TabletOffset => format!("{:+.0} ms", s.tablet_offset_ms),
             Row::Zoom => format!("{:.2}x", s.tablet_zoom),
             Row::Press => format!("{}", s.tablet_press_threshold),
+            Row::Hitsounds => on_off(s.hitsound_mode != 0).into(),
+            Row::HitVolume => format!("{:.0}%", s.hitsound_volume * 100.0),
+            Row::PianoTone => {
+                if s.hitsound_tonal > 0.0 {
+                    format!("{:.0}%", s.hitsound_tonal * 100.0)
+                } else {
+                    "OFF".into()
+                }
+            }
+            Row::Attack => format!("{:.0}%", s.hitsound_attack * 100.0),
             Row::Volume => format!("{:.0}%", s.volume * 100.0),
             Row::AudioOffset => format!("{:+.0} ms", s.audio_offset_ms),
             Row::ScrollSpeed => format!("{:.2}x", s.scroll_speed),
+            Row::SlideLatch => on_off(s.slide_latch),
             _ => String::new(),
         }
     }
@@ -1250,6 +1304,67 @@ fn field_view(text: &Text, s: &str, caret: usize, max_w: f32, size: f32) -> (Str
 mod tests {
     use super::*;
     use winit::keyboard::{Key, NamedKey};
+
+    /// Новые строки звука доступны, меняются стрелками и не вылезают за
+    /// карточку AUDIO в окне 1280x720.
+    #[test]
+    fn audio_rows_fit_and_adjust() {
+        let on = crate::online::Online {
+            state: crate::online::AuthState::default(),
+        };
+        let mut sc = SettingsScreen::new(Settings::default(), &on);
+        sc.layout_for_test(1280.0, 720.0, false);
+        let audio = sc.card_rect("AUDIO").expect("AUDIO card");
+        let game = sc.card_rect("GAMEPLAY").expect("GAMEPLAY card");
+        for (card, rows) in [
+            (
+                audio,
+                &[Row::Volume, Row::AudioOffset, Row::Fullscreen, Row::Attack][..],
+            ),
+            (
+                game,
+                &[
+                    Row::Hitsounds,
+                    Row::HitVolume,
+                    Row::PianoTone,
+                ][..],
+            ),
+        ] {
+            let mut last_bottom = 0.0f32;
+            for &row in rows {
+                let r = sc.row_rect(row).unwrap_or_else(|| panic!("no rect for {row:?}"));
+                assert!(
+                    r[0] >= card[0] && r[0] + r[2] <= card[0] + card[2] + 0.5,
+                    "{row:?} outside card"
+                );
+                assert!(
+                    r[1] + r[3] <= card[1] + card[3] + 0.5,
+                    "{row:?} overflows card"
+                );
+                last_bottom = last_bottom.max(r[1] + r[3]);
+            }
+            assert!(last_bottom <= card[1] + card[3]);
+        }
+        assert!(audio[1] + audio[3] <= 660.0, "audio card overlaps buttons at 720p");
+        assert!(
+            audio[1] > game[1] + game[3],
+            "AUDIO (left) and GAMEPLAY (right) should not overlap vertically"
+        );
+
+        sc.select(Row::PianoTone, false);
+        let before = sc.draft.hitsound_tonal;
+        let _ = sc.on_key(&Key::Named(NamedKey::ArrowRight), false, false);
+        assert!(sc.draft.hitsound_tonal > before);
+        sc.select(Row::Attack, false);
+        let before = sc.draft.hitsound_attack;
+        let _ = sc.on_key(&Key::Named(NamedKey::ArrowRight), false, false);
+        assert!(sc.draft.hitsound_attack > before);
+
+        // Hitsounds is a plain ON/OFF switch now
+        sc.select(Row::Hitsounds, false);
+        let _ = sc.on_key(&Key::Named(NamedKey::Space), false, false);
+        assert_ne!(sc.draft.hitsound_mode, 0, "Space turns hitsounds ON");
+    }
 
     /// Новые переключатели достижимы стрелками и включаются Space, как и
     /// остальные строки. Заодно проверяем порядок строк (рядом с MouseAbs).

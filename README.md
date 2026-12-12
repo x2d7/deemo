@@ -30,12 +30,12 @@ the compositor to ignore the pen, so it moves only the game cursor.
 
 ## Install from release
 
-Download `deemo-0.1.1-linux-x86_64.tar.gz` from the
+Download `deemo-0.1.2-linux-x86_64.tar.gz` from the
 [releases page](https://github.com/x2d7/deemo/releases), then:
 
 ```sh
-tar xzf deemo-0.1.1-linux-x86_64.tar.gz
-cd deemo-0.1.1
+tar xzf deemo-0.1.2-linux-x86_64.tar.gz
+cd deemo-0.1.2
 ./deemo
 ```
 

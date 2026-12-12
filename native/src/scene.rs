@@ -345,6 +345,8 @@ mod tests {
                 TrackPoint { t: 0.0, x: 1.0 },
                 TrackPoint { t: 1.0, x: 1.0 },
             ],
+            input_flags: vec![],
+            input_track: vec![],
         };
         let driver = ReplayDriver::new(&chart, &blob, "kid").unwrap();
         let mut out = Vec::new();

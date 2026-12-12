@@ -1,0 +1,14 @@
+Piano tones for the quiet tonal bed (`data/hitsounds/piano/NNN.wav`).
+
+Source: FluidR3_GM.sf2, program 0 "Acoustic Grand Piano".
+FluidR3 GM SoundFont, Copyright (c) 2000-2002, 2008 Frank Wen.
+Licence: MIT (the same licence as the Fedora package
+`fluid-soundfont-gm-3.1-37.fc45`).
+
+Rendered offline with libfluidsynth, one WAV per MIDI note 21..108:
+note-on velocity 90, first 1.1 s, low-pass at 5.2 kHz, 1 ms fade-in,
+30 ms fade-out, RMS-matched across the keyboard (target -22 dBFS,
+peak capped at -4 dBFS). 44.1 kHz mono 16-bit.
+
+The game never transposes these files: `sounds[].p` selects the nearest
+note. They are mixed at a very low level under the unpitched attack.

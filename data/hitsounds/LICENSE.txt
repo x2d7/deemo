@@ -1,0 +1,17 @@
+Mechanical piano sounds from the Freesound pack
+"Piano Ambience (Pedal Presses, Bench Creaks, Hammer Strikes)"
+by 149203, https://freesound.org/people/149203/packs/7967/
+All sounds in the pack are Creative Commons 0 (CC0): public domain.
+
+`vel_*/` are built from the original CC0 recordings
+(see native/scripts/build-hitsound-banks.py). Attack files also have two
+round-robin variants (`*_rr2.wav`, `*_rr3.wav`) built from the same recording.
+
+`piano/` is a separate, quiet tonal bed rendered from FluidR3_GM.sf2
+(MIT); see `piano/LICENSE.txt`. Only this bed uses the chart's `p` value.
+
+
+Processing: onset trimmed, band-split layers, DC removed, 0.3 ms fade-in and
+6 ms fade-out, peak-normalised. See native/AUDIO.md.
+
+
